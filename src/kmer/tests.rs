@@ -29,9 +29,12 @@ fn check_word(bases: &[u8]) {
 
 fn check_scan(sequence: &[u8], k: usize) {
     let mut scan = DnaKmers::new(sequence, k).unwrap();
+    let starts = sequence.len().saturating_sub(k - 1);
+    assert_eq!(scan.size_hint(), (0, Some(starts)));
     for (start, bits) in oracle::windows(sequence, k) {
         let actual = scan.next().map(|(i, word)| (i, word.k(), word.bits()));
         assert_eq!(actual, Some((start, k, bits)), "{sequence:?}");
+        assert_eq!(scan.size_hint(), (0, Some(starts - start - 1)));
     }
     assert_eq!(scan.next(), None, "{sequence:?}, k={k}");
     assert_eq!(scan.size_hint(), (0, Some(0)));
@@ -124,6 +127,21 @@ fn rolling_edges_overlaps_and_adjacent_breaks() {
         sequence[2 * k + 1..].fill(b'A');
         check_scan(&sequence, k);
     }
+}
+
+#[test]
+fn rolling_resumes_after_short_circuit_and_breaks() {
+    let mut scan = DnaKmers::new(b"TTA\0NacgT?", 2).unwrap();
+    let tie = scan.find(|(_, word)| word.canonical().1 == Strand::Palindrome);
+    assert_eq!(tie, Some((1, DnaKmer::encode(b"TA").unwrap())));
+
+    let ac = DnaKmer::encode(b"AC").unwrap();
+    let cg = DnaKmer::encode(b"CG").unwrap();
+    let mut rest = scan.map(|(start, word)| (start, word.canonical()));
+    assert_eq!(rest.next(), Some((5, (ac, Strand::Forward))));
+    assert_eq!(rest.next(), Some((6, (cg, Strand::Palindrome))));
+    assert_eq!(rest.next(), Some((7, (ac, Strand::Reverse))));
+    assert_eq!(rest.next(), None);
 }
 
 fn enumerate(bases: &mut [u8], alphabet: &[u8], mut visit: impl FnMut(&[u8])) {

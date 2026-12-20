@@ -251,15 +251,15 @@ impl Iterator for DnaKmers<'_> {
             let end = self.next;
             self.next += 1;
             let digit = DIGITS[byte as usize];
+            // Keep the mask off the rolling dependency. At a break the low
+            // pair is a placeholder; k fresh shifts evict it before emission.
+            self.bits = (self.bits << 2) | u64::from(digit & 3);
             if digit == INVALID {
-                // By this inclusive end, k shifts will have evicted all stale digits.
                 self.first_end = end + self.k as usize;
-                continue;
             }
-            self.bits = ((self.bits << 2) | u64::from(digit)) & self.mask;
             if end >= self.first_end {
                 let word = DnaKmer {
-                    bits: self.bits,
+                    bits: self.bits & self.mask,
                     k: self.k,
                 };
                 return Some((self.next - word.k(), word));
