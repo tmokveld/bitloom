@@ -1,0 +1,277 @@
+//! Contiguous DNA words of 1 through 32 bases.
+//!
+//! Only ASCII A, C, G and T in either case are bases. [`DnaKmer::encode`]
+//! rejects any other byte. [`DnaKmers`] instead skips precisely the windows
+//! containing it. Scan records separately; no headers or separators are parsed.
+
+use core::cmp::Ordering;
+use core::fmt;
+use core::iter::FusedIterator;
+
+const BASES: &[u8; 4] = b"ACGT";
+const INVALID: u8 = 4;
+const DIGITS: [u8; 256] = {
+    let mut digits = [INVALID; 256];
+    let mut i = 0;
+    while i < BASES.len() {
+        digits[BASES[i] as usize] = i as u8;
+        digits[BASES[i].to_ascii_lowercase() as usize] = i as u8;
+        i += 1;
+    }
+    digits
+};
+
+/// An invalid DNA word, packed representation or scan width.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// The requested length is outside `1..=32`.
+    InvalidLength { k: usize },
+    /// The first non-ACGT byte and its zero-based offset in the word.
+    InvalidBase { position: usize, byte: u8 },
+    /// A bit above the low `2*k` bits was set.
+    ExcessBits { bits: u64, k: usize },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLength { k } => write!(f, "DNA k-mer length {k} is outside 1..=32"),
+            Self::InvalidBase { position, byte } => {
+                write!(f, "invalid DNA byte {byte:#04x} at position {position}")
+            }
+            Self::ExcessBits { bits, k } => write!(f, "{bits:#x} does not fit in {k} DNA bases"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// Orientation of a canonical word relative to the input.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Strand {
+    /// The input is strictly smaller than its reverse complement.
+    Forward,
+    /// The reverse complement is strictly smaller than the input.
+    Reverse,
+    /// Both orientations spell the same word.
+    Palindrome,
+}
+
+fn checked_k(k: usize) -> Result<u8, Error> {
+    if (1..=DnaKmer::MAX_K).contains(&k) {
+        Ok(k as u8)
+    } else {
+        Err(Error::InvalidLength { k })
+    }
+}
+
+fn padding(k: u8) -> u32 {
+    u64::BITS - 2 * u32::from(k)
+}
+
+/// A packed DNA word. Equality and hashing include the length: `A` and `AA`
+/// are distinct even though their packed bits are both zero.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct DnaKmer {
+    bits: u64,
+    k: u8,
+}
+
+impl DnaKmer {
+    /// Maximum number of two-bit bases in one word.
+    pub const MAX_K: usize = 32;
+
+    /// Encode the entire slice, accepting either ASCII case.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidLength`] before inspecting bases if the length
+    /// is outside `1..=32`, otherwise [`Error::InvalidBase`] at the first bad byte.
+    ///
+    /// ```
+    /// use bitloom::kmer::DnaKmer;
+    /// let word = DnaKmer::encode(b"aCgT")?;
+    /// assert_eq!((word.k(), word.bits()), (4, 0b00_01_10_11));
+    /// assert_eq!(DnaKmer::from_bits(word.bits(), word.k())?, word);
+    /// # Ok::<(), bitloom::kmer::Error>(())
+    /// ```
+    #[inline]
+    pub fn encode(bases: &[u8]) -> Result<Self, Error> {
+        let k = checked_k(bases.len())?;
+        let mut bits = 0;
+        for (position, &byte) in bases.iter().enumerate() {
+            let digit = DIGITS[byte as usize];
+            if digit == INVALID {
+                return Err(Error::InvalidBase { position, byte });
+            }
+            bits = (bits << 2) | u64::from(digit);
+        }
+        Ok(Self { bits, k })
+    }
+
+    /// Restore a word from [`bits`](Self::bits) and its original length.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidLength`] for a length outside `1..=32` or
+    /// [`Error::ExcessBits`] for nonzero padding. No bits are silently dropped.
+    pub fn from_bits(bits: u64, k: usize) -> Result<Self, Error> {
+        let length = checked_k(k)?;
+        if bits > u64::MAX >> padding(length) {
+            return Err(Error::ExcessBits { bits, k });
+        }
+        Ok(Self { bits, k: length })
+    }
+
+    /// Number of bases, including leading A bases.
+    pub fn k(self) -> usize {
+        self.k as usize
+    }
+
+    /// Low `2*k` bits, with A=00, C=01, G=10, T=11 and the first base in
+    /// the most significant used pair. For equal lengths, numeric ordering
+    /// is lexicographic. Store the length separately if retaining only bits.
+    pub fn bits(self) -> u64 {
+        self.bits
+    }
+
+    /// Write uppercase ASCII into the first `k` bytes of `buffer` and return
+    /// that slice. The rest of the buffer is unchanged.
+    ///
+    /// ```
+    /// use bitloom::kmer::DnaKmer;
+    /// let mut buffer = [0; DnaKmer::MAX_K];
+    /// assert_eq!(DnaKmer::from_bits(1, 3)?.decode(&mut buffer), b"AAC");
+    /// # Ok::<(), bitloom::kmer::Error>(())
+    /// ```
+    pub fn decode(self, buffer: &mut [u8; Self::MAX_K]) -> &[u8] {
+        let bases = &mut buffer[..self.k()];
+        let mut bits = self.bits;
+        for byte in bases.iter_mut().rev() {
+            *byte = BASES[(bits & 3) as usize];
+            bits >>= 2;
+        }
+        bases
+    }
+
+    /// Reverse the order and complement each base (A ↔ T, C ↔ G).
+    #[must_use]
+    #[inline]
+    pub fn reverse_complement(self) -> Self {
+        // Bit reversal also swaps the bits within each pair. Undo that swap;
+        // complementing both bits maps each digit d to 3-d.
+        const EVEN: u64 = 0x5555_5555_5555_5555;
+        let rev = !self.bits.reverse_bits();
+        let pairs = ((rev & EVEN) << 1) | ((rev >> 1) & EVEN);
+        Self {
+            bits: pairs >> padding(self.k),
+            k: self.k,
+        }
+    }
+
+    /// The lexicographically smaller of this word and its reverse complement,
+    /// with orientation relative to this word. A tie is a palindrome.
+    ///
+    /// ```
+    /// use bitloom::kmer::{DnaKmer, Strand};
+    /// let (key, strand) = DnaKmer::encode(b"GTT")?.canonical();
+    /// assert_eq!(key.to_string(), "AAC");
+    /// assert_eq!(strand, Strand::Reverse);
+    /// assert_eq!(DnaKmer::encode(b"AT")?.canonical().1, Strand::Palindrome);
+    /// # Ok::<(), bitloom::kmer::Error>(())
+    /// ```
+    #[inline]
+    pub fn canonical(self) -> (Self, Strand) {
+        let reverse = self.reverse_complement();
+        match self.bits.cmp(&reverse.bits) {
+            Ordering::Less => (self, Strand::Forward),
+            Ordering::Greater => (reverse, Strand::Reverse),
+            Ordering::Equal => (self, Strand::Palindrome),
+        }
+    }
+}
+
+impl fmt::Display for DnaKmer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut buffer = [0; Self::MAX_K];
+        let bases = self.decode(&mut buffer);
+        f.pad(core::str::from_utf8(bases).expect("DNA bases are ASCII"))
+    }
+}
+
+/// Rolling `(start, word)` pairs in increasing zero-based byte order.
+/// Each word covers `start..start+k` in the original slice. Overlaps and
+/// repeated words are retained. The scan takes linear time and constant space.
+#[derive(Clone, Debug)]
+pub struct DnaKmers<'a> {
+    sequence: &'a [u8],
+    next: usize,
+    first_end: usize,
+    bits: u64,
+    mask: u64,
+    k: u8,
+}
+
+impl<'a> DnaKmers<'a> {
+    /// Scan one record. Any non-ACGT byte breaks the run; the next word
+    /// needs `k` fresh bases. A slice shorter than `k` yields no words.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidLength`] for a length outside `1..=32`.
+    ///
+    /// ```
+    /// use bitloom::kmer::{DnaKmer, DnaKmers};
+    /// let mut words = DnaKmers::new(b"aCgNtt", 2)?;
+    /// assert_eq!(words.next(), Some((0, DnaKmer::encode(b"AC")?)));
+    /// assert_eq!(words.next(), Some((1, DnaKmer::encode(b"CG")?)));
+    /// assert_eq!(words.next(), Some((4, DnaKmer::encode(b"TT")?)));
+    /// assert_eq!(words.next(), None);
+    /// # Ok::<(), bitloom::kmer::Error>(())
+    /// ```
+    pub fn new(sequence: &'a [u8], k: usize) -> Result<Self, Error> {
+        let k = checked_k(k)?;
+        Ok(Self {
+            sequence,
+            next: 0,
+            first_end: k as usize - 1,
+            bits: 0,
+            mask: u64::MAX >> padding(k),
+            k,
+        })
+    }
+}
+
+impl Iterator for DnaKmers<'_> {
+    type Item = (usize, DnaKmer);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(&byte) = self.sequence.get(self.next) {
+            let end = self.next;
+            self.next += 1;
+            let digit = DIGITS[byte as usize];
+            if digit == INVALID {
+                // By this inclusive end, k shifts will have evicted all stale digits.
+                self.first_end = end + self.k as usize;
+                continue;
+            }
+            self.bits = ((self.bits << 2) | u64::from(digit)) & self.mask;
+            if end >= self.first_end {
+                let word = DnaKmer {
+                    bits: self.bits,
+                    k: self.k,
+                };
+                return Some((self.next - word.k(), word));
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let earliest = self.next.max(self.first_end);
+        (0, Some(self.sequence.len().saturating_sub(earliest)))
+    }
+}
+
+impl FusedIterator for DnaKmers<'_> {}
+
+#[cfg(test)]
+mod tests;

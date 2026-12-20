@@ -1,0 +1,10 @@
+[package]
+name = "bitloom"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91.1"
+license = "MIT"
+description = "Sequence seeding and indexing primitives, starting with packed DNA k-mers"
+readme = "README.md"
+keywords = ["kmer", "dna", "seeding", "bioinformatics"]
+categories = ["algorithms", "science::bioinformatics::sequence-analysis"]
