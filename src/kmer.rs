@@ -181,11 +181,14 @@ impl DnaKmer {
     #[inline]
     pub fn canonical(self) -> (Self, Strand) {
         let reverse = self.reverse_complement();
-        match self.bits.cmp(&reverse.bits) {
-            Ordering::Less => (self, Strand::Forward),
-            Ordering::Greater => (reverse, Strand::Reverse),
-            Ordering::Equal => (self, Strand::Palindrome),
-        }
+        // Select the key independently of the three-way strand decision.
+        let bits = self.bits.min(reverse.bits);
+        let strand = match self.bits.cmp(&reverse.bits) {
+            Ordering::Equal => Strand::Palindrome,
+            Ordering::Less => Strand::Forward,
+            Ordering::Greater => Strand::Reverse,
+        };
+        (Self { bits, ..self }, strand)
     }
 }
 
