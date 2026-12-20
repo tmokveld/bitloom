@@ -1,0 +1,20 @@
+[package]
+name = "bitloom-bench"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.91.1"
+publish = false
+
+[workspace]
+
+[[bench]]
+name = "kmers"
+path = "bench.rs"
+harness = false
+
+[dependencies]
+bitloom = { path = "../.." }
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1

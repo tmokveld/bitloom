@@ -45,6 +45,12 @@ cargo +1.91.1 test --locked
 cargo +1.91.1 test --locked --release
 ```
 
+The [local benchmark](tools/kmer-bench/README.md) has a separate manifest and lockfile. It checks results before timing re-encoding, rolling iteration and canonicalization on the same records.
+
+```sh
+cargo bench --locked --manifest-path tools/kmer-bench/Cargo.toml --bench kmers
+```
+
 ## Scope
 
 Seeding and indexing are independent directions. Future seed selectors should not require an index, and a full-text index should be usable without extracting seeds. Index construction and querying should be separate operations. Packed sequences, further seed families, indexes, exact and approximate search, and candidate discovery are not implemented yet.
