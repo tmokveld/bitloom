@@ -20,9 +20,11 @@ Record the revision, CPU, compiler and `RUSTFLAGS` with the CSV. The bench profi
 |---|---|
 | `repack` | Visit every overlapping slice and encode it from scratch. Skip invalid windows. |
 | `rolling` | Construct `DnaKmers` and consume its positioned forward words. Same output as `repack`. |
-| `canonical` | Roll, then consume the smaller key and its orientation at each position. |
+| `fold` | Consume the same positioned forward words via `Iterator::fold` instead of a `for` loop. |
+| `canonical` | Pull each word with a `for` loop and consume the smaller key and its orientation. |
+| `canonical-fold` | Perform the same canonical reduction via `Iterator::fold`. |
 
-Each pass folds keys and record-relative starts into a wrapping checksum, also including strand for `canonical`. Inputs, k and results pass through `black_box`. There is no output vector. Before timing, the harness checks all positions and words against re-encoding, compares canonical choices with a separately complemented byte sequence and checks the reductions. The library tests supply the independent packing oracle.
+Each pass folds keys and record-relative starts into a wrapping checksum, also including strand for both canonical scans. Inputs, k and results pass through `black_box`. There is no output vector. Before timing, the harness checks the complete fold stream against `next()`, checks all positions and words against re-encoding, compares canonical choices with a separately complemented byte sequence and checks both pairs of reductions. The library tests supply the independent packing oracle.
 
 For each operation the harness warms up by doubling the number of passes until a sample takes at least 4 ms. It then rotates operation order over nine rounds and reports rates from the median elapsed time. `Mbase/s` counts millions of **input bytes** per second, including invalid bytes and incomplete windows. `Mkey/s` counts millions of **emitted words** per second. Neither includes data generation, validation, parsing or I/O.
 

@@ -31,11 +31,14 @@ fn check_scan(sequence: &[u8], k: usize) {
     let mut scan = DnaKmers::new(sequence, k).unwrap();
     let starts = sequence.len().saturating_sub(k - 1);
     assert_eq!(scan.size_hint(), (0, Some(starts)));
-    for (start, bits) in oracle::windows(sequence, k) {
-        let actual = scan.next().map(|(i, word)| (i, word.k(), word.bits()));
-        assert_eq!(actual, Some((start, k, bits)), "{sequence:?}");
+    let mut expected = oracle::windows(sequence, k);
+    scan.clone().fold((), |(), (start, word)| {
+        assert_eq!(expected.next(), Some((start, word.bits())), "{sequence:?}");
+        assert_eq!(word.k(), k);
+        assert_eq!(scan.next(), Some((start, word)), "{sequence:?}");
         assert_eq!(scan.size_hint(), (0, Some(starts - start - 1)));
-    }
+    });
+    assert_eq!(expected.next(), None, "{sequence:?}, k={k}");
     assert_eq!(scan.next(), None, "{sequence:?}, k={k}");
     assert_eq!(scan.size_hint(), (0, Some(0)));
     assert_eq!(scan.next(), None);
@@ -142,6 +145,29 @@ fn rolling_resumes_after_short_circuit_and_breaks() {
     assert_eq!(rest.next(), Some((6, (cg, Strand::Palindrome))));
     assert_eq!(rest.next(), Some((7, (ac, Strand::Reverse))));
     assert_eq!(rest.next(), None);
+}
+
+#[test]
+fn fold_from_each_resumable_cursor() {
+    let mut bases = [b'T'; 108];
+    bases[34..36].copy_from_slice(b"N?");
+    bases[36..72].fill(b'a');
+    bases[72] = 255;
+    bases[73..104].fill(b'G');
+    bases[106] = b'N';
+    for k in 1..=32 {
+        let expected: Vec<_> = oracle::windows(&bases, k).collect();
+        let mut iter = DnaKmers::new(&bases, k).unwrap();
+        for skipped in 0..=expected.len() {
+            let end = iter.clone().fold(skipped, |j, (pos, word)| {
+                assert_eq!((pos, word.bits()), expected[j]);
+                j + 1
+            });
+            assert_eq!(end, expected.len());
+            assert_eq!(iter.next().is_some(), skipped < expected.len());
+        }
+        assert_eq!(iter.fold(17, |n, _| n + 1), 17);
+    }
 }
 
 fn enumerate(bases: &mut [u8], alphabet: &[u8], mut visit: impl FnMut(&[u8])) {

@@ -268,6 +268,30 @@ impl Iterator for DnaKmers<'_> {
         None
     }
 
+    #[inline]
+    fn fold<B, F>(self, mut acc: B, mut consume: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        let k = self.k as usize;
+        // first_end + 1 = run_start + k, even after a partial scan.
+        let mut run = self.next + (k - 1) - self.first_end;
+        let mut bits = self.bits;
+        for (i, &byte) in self.sequence[self.next..].iter().enumerate() {
+            let digit = DIGITS[byte as usize];
+            bits = (bits << 2) | u64::from(digit & 3);
+            run = if digit < INVALID { run + 1 } else { 0 };
+            if run >= k {
+                let word = DnaKmer {
+                    bits: bits & self.mask,
+                    k: self.k,
+                };
+                acc = consume(acc, (self.next + i + 1 - k, word));
+            }
+        }
+        acc
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         let earliest = self.next.max(self.first_end);
         (0, Some(self.sequence.len().saturating_sub(earliest)))

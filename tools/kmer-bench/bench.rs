@@ -9,10 +9,12 @@ const ROUNDS: usize = 9;
 const TARGET: Duration = Duration::from_millis(4);
 
 type Scan = fn(&[u8], usize) -> u64;
-const SCANS: [(&str, Scan); 3] = [
+const SCANS: [(&str, Scan); 5] = [
     ("repack", repack),
     ("rolling", rolling),
+    ("fold", fold),
     ("canonical", canonical),
+    ("canonical-fold", canonical_fold),
 ];
 
 fn repack(record: &[u8], k: usize) -> u64 {
@@ -40,6 +42,23 @@ fn canonical(record: &[u8], k: usize) -> u64 {
         sum = sum.wrapping_add(key.bits() ^ start as u64 ^ strand as u64);
     }
     sum
+}
+
+fn fold(record: &[u8], k: usize) -> u64 {
+    DnaKmers::new(record, k)
+        .unwrap()
+        .fold(0, |sum, (start, word)| {
+            sum.wrapping_add(word.bits() ^ start as u64)
+        })
+}
+
+fn canonical_fold(record: &[u8], k: usize) -> u64 {
+    DnaKmers::new(record, k)
+        .unwrap()
+        .fold(0, |sum, (start, word)| {
+            let (key, strand) = word.canonical();
+            sum.wrapping_add(key.bits() ^ start as u64 ^ strand as u64)
+        })
 }
 
 // Check complete streams before timing. Read the opposite strand from a
@@ -81,8 +100,18 @@ fn validate(record: &[u8], k: usize) -> usize {
         count += 1;
     }
     assert_eq!(scan.next(), None);
-    assert_eq!(rolling(record, k), repack(record, k));
+    let mut pull = DnaKmers::new(record, k).unwrap();
+    let folded = pull.clone().fold(0, |n, hit| {
+        assert_eq!(pull.next(), Some(hit));
+        n + 1
+    });
+    assert_eq!(folded, count);
+    assert_eq!(pull.next(), None);
+    let forward = repack(record, k);
+    assert_eq!(rolling(record, k), forward);
+    assert_eq!(fold(record, k), forward);
     assert_eq!(canonical(record, k), sum);
+    assert_eq!(canonical_fold(record, k), sum);
     count
 }
 

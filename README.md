@@ -30,6 +30,7 @@ fn main() -> Result<(), Error> {
 
 - **One word:** `DnaKmer::encode` requires 1–32 bases. It checks length first, then reports the first invalid byte and its offset. Decoding and display use uppercase ASCII.
 - **One record:** `DnaKmers::new` returns every valid overlapping window in one pass, with zero-based starts in the original slice. A, C, G and T accept either ASCII case. Anything else, including N, U, whitespace and non-ASCII bytes, breaks the run. Remove file formatting first and scan records separately.
+- **Consuming a scan:** `words.fold(init, |acc, (start, word)| ...)` visits every remaining hit in order, even after earlier calls to `next()`. It consumes the iterator. Use `next()` or `find()` when you need to stop early and resume.
 - **One key per strand pair:** `canonical()` chooses the lexicographically smaller spelling and reports `Forward`, `Reverse` or `Palindrome` relative to the input. It never changes coordinates.
 - **Storage:** A=00, C=01, G=10 and T=11. The last base occupies the low two bits. Keep k alongside raw bits: `A` and `AA` both encode as zero. Every `u64` is a valid 32-mer; there is no reserved missing value.
 
