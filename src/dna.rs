@@ -1,0 +1,264 @@
+//! Packed DNA records, independent of k-mer width and record boundaries.
+//!
+//! Every input byte occupies one position. ASCII A/C/G/T in either case
+//! decode to uppercase; **everything else** decodes to `N` and breaks a run.
+//! Neither case nor the original spelling of a break can be recovered.
+//!
+//! ```
+//! use bitloom::dna::PackedDna;
+//! let dna = PackedDna::encode(b"taCg?uT");
+//! let read = dna.view().slice(1..6).unwrap();
+//! assert_eq!(read.get(0), Some(b'A'));
+//! assert!(!read.is_valid(3));
+//! assert_eq!(read.get(5), None);
+//! assert_eq!(read.decode(&mut [0; 5]).unwrap(), b"ACGNN");
+//! ```
+
+use core::ops::Range;
+
+#[cfg(feature = "simd")]
+mod simd;
+#[cfg(test)]
+mod tests;
+
+#[cfg(feature = "simd")]
+pub(crate) const SIMD: bool = cfg!(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    target_feature = "sse2",
+    target_feature = "simd128"
+));
+
+// Classify once. The portable loop leaves the digit in bits 0..2 and
+// validity in bit 4 of each byte, separate from the two gathers below.
+#[inline]
+pub(crate) fn pack(bytes: &[u8; 32]) -> (u64, u32) {
+    #[cfg(feature = "simd")]
+    if SIMD {
+        return simd::pack(bytes);
+    }
+    let mut tags = [0; 32];
+    for (out, &byte) in tags.iter_mut().zip(bytes) {
+        let x = byte | 32;
+        let (a, c, g, t) = (x == b'a', x == b'c', x == b'g', x == b't');
+        *out = u8::from(c | t) | (u8::from(g | t) << 1) | (u8::from(a | c | g | t) << 4);
+    }
+    let mut payload = 0;
+    let mut valid = 0;
+    for (i, &group) in tags.as_chunks::<8>().0.iter().enumerate() {
+        let raw = u64::from_le_bytes(group);
+        let rev = raw.swap_bytes();
+        // Join neighboring digits and gather the four nibbles at bits 36..52.
+        let pairs = (rev | (rev >> 6)) & 0x000f_000f_000f_000f;
+        let digits = pairs.wrapping_mul(0x0010_0100_1001) >> 36;
+        payload = (payload << 16) | (digits & 0xffff);
+        // Move bit 8*j+4 to 56+j with multiplier bit 52-7*j.
+        let flags = (raw & 0x1010_1010_1010_1010).wrapping_mul(0x0010_2040_8102_0408) >> 56;
+        valid |= (flags as u32) << (8 * i);
+    }
+    (payload, valid)
+}
+
+/// Owned DNA in sequence order. The payload uses `ceil(len/4)` bytes,
+/// plus `ceil(len/8)` bytes of validity only if there is a break. No guard
+/// bytes or reverse strand are stored. See [`Self::view`] for access.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PackedDna {
+    payload: Vec<u8>,
+    validity: Vec<u8>,
+    len: usize,
+}
+
+impl PackedDna {
+    /// Pack any byte slice, including an empty record. Non-ACGT bytes become breaks.
+    pub fn encode(record: &[u8]) -> Self {
+        let mut dna = Self::default();
+        dna.repack(record);
+        dna
+    }
+
+    /// Replace the record, reusing both allocations. Capacity from previous
+    /// records is retained even when the new record needs no validity plane.
+    pub fn repack(&mut self, record: &[u8]) {
+        self.payload.clear();
+        self.validity.clear();
+        self.len = record.len();
+        self.payload.reserve_exact(self.len.div_ceil(4));
+        let (words, tail) = record.as_chunks::<32>();
+        for (i, word) in words.iter().enumerate() {
+            let (bits, valid) = pack(word);
+            self.payload.extend_from_slice(&bits.to_be_bytes());
+            if valid != u32::MAX || !self.validity.is_empty() {
+                self.append_flags(4 * i, valid, 4);
+            }
+        }
+        if !tail.is_empty() {
+            let mut last = [0; 32];
+            last[..tail.len()].copy_from_slice(tail);
+            let (bits, valid) = pack(&last);
+            self.payload
+                .extend_from_slice(&bits.to_be_bytes()[..tail.len().div_ceil(4)]);
+            if valid != (1 << tail.len()) - 1 || !self.validity.is_empty() {
+                self.append_flags(4 * words.len(), valid, tail.len().div_ceil(8));
+            }
+        }
+    }
+
+    #[inline]
+    fn append_flags(&mut self, offset: usize, flags: u32, count: usize) {
+        if self.validity.is_empty() {
+            // The first break certifies that all earlier words were clean.
+            self.validity.reserve_exact(self.len.div_ceil(8));
+            self.validity.resize(offset, 0xff);
+        }
+        self.validity
+            .extend_from_slice(&flags.to_le_bytes()[..count]);
+    }
+
+    /// Number of positions, including invalid bases.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the record contains no positions.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Four pairs per byte, most significant first: A=00, C=01, G=10, T=11.
+    /// Breaks and unused pairs are zero. Keep the length and validity with it.
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// One bit per position, least significant first; set for A/C/G/T.
+    /// Unused bits are zero. `None` means all positions are valid.
+    pub fn validity(&self) -> Option<&[u8]> {
+        (!self.validity.is_empty()).then_some(&self.validity)
+    }
+
+    /// Borrow the entire record without allocating or copying bases.
+    pub fn view(&self) -> PackedDnaView<'_> {
+        PackedDnaView {
+            payload: &self.payload,
+            validity: &self.validity,
+            len: self.len,
+            dp: 0,
+            dv: 0,
+        }
+    }
+}
+
+/// A borrowed interval of packed DNA. Copying or slicing a view is O(1).
+/// All positions are relative to this view, not its parent. A view can
+/// outlive an intermediate view, but never its backing storage.
+#[derive(Clone, Copy, Debug)]
+pub struct PackedDnaView<'a> {
+    payload: &'a [u8],
+    validity: &'a [u8], // Empty means implicit all-valid.
+    len: usize,
+    dp: u8,
+    dv: u8,
+}
+
+impl<'a> PackedDnaView<'a> {
+    /// Borrow `len` positions from `(bytes, starting_bit)` in each plane.
+    /// Count payload bits from the MSB of byte zero and validity bits from
+    /// the LSB. Origins are independent; a pair may straddle two bytes.
+    /// The digit order is that of [`PackedDna::payload`]. Pass `None` only
+    /// for all-valid data. A clear flag hides its pair regardless of value.
+    /// No alignment, zero padding or guard bytes are required.
+    ///
+    /// Returns `None` if a requested bit range overflows `usize` or extends
+    /// past its slice. Empty ranges may start at the end but not beyond it.
+    /// This is a bounds check, not a check of the caller's encoding.
+    ///
+    /// ```
+    /// use bitloom::dna::PackedDnaView;
+    /// let dna = PackedDnaView::from_parts((&[0x1b], 2), Some((&[0x14], 2)), 3).unwrap();
+    /// assert_eq!(dna.decode(&mut [0; 3]).unwrap(), b"CNT");
+    /// ```
+    pub fn from_parts(
+        payload: (&'a [u8], usize),
+        validity: Option<(&'a [u8], usize)>,
+        len: usize,
+    ) -> Option<Self> {
+        fn plane((bytes, start): (&[u8], usize), bits: usize) -> Option<(&[u8], u8)> {
+            let end = start.checked_add(bits)?;
+            let span = bytes.get(start / 8..end.div_ceil(8))?;
+            Some((span, (start % 8) as u8))
+        }
+        let (payload, dp) = plane(payload, len.checked_mul(2)?)?;
+        let (validity, dv) = match validity {
+            Some(flags) => plane(flags, len)?,
+            None => (&[][..], 0),
+        };
+        Some(Self {
+            payload,
+            validity,
+            len,
+            dp,
+            dv,
+        })
+    }
+
+    /// Number of positions in this interval, including breaks.
+    pub fn len(self) -> usize {
+        self.len
+    }
+
+    /// Whether this interval is empty.
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    /// Borrow a half-open range relative to this view. Returns `None` for
+    /// reversed or out-of-bounds ranges, without clipping either endpoint.
+    #[inline]
+    pub fn slice(self, range: Range<usize>) -> Option<Self> {
+        if range.end > self.len {
+            return None;
+        }
+        let len = range.end.checked_sub(range.start)?;
+        // End bit coordinates fit by construction, even after nested cuts.
+        let payload = (self.payload, usize::from(self.dp) + 2 * range.start);
+        let flags = (!self.validity.is_empty())
+            .then_some((self.validity, usize::from(self.dv) + range.start));
+        Self::from_parts(payload, flags, len)
+    }
+
+    /// True only for an in-bounds A/C/G/T position.
+    #[inline]
+    pub fn is_valid(self, index: usize) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let bit = usize::from(self.dv) + index;
+        self.validity.is_empty() || self.validity[bit / 8] & (1 << (bit % 8)) != 0
+    }
+
+    /// Uppercase ASCII base, `Some(b'N')` for a break, or `None` out of bounds.
+    #[inline]
+    pub fn get(self, index: usize) -> Option<u8> {
+        if !self.is_valid(index) {
+            return (index < self.len).then_some(b'N');
+        }
+        let bit = usize::from(self.dp) + 2 * index;
+        let byte = self.payload[bit / 8];
+        let pair = if bit % 8 == 7 {
+            (byte << 1) | (self.payload[bit / 8 + 1] >> 7)
+        } else {
+            byte >> (6 - bit % 8)
+        };
+        Some(b"ACGT"[usize::from(pair & 3)])
+    }
+
+    /// Write normalized ASCII into the first `len()` bytes and return them.
+    /// Returns `None` without writing if the destination is too short.
+    pub fn decode(self, buffer: &mut [u8]) -> Option<&[u8]> {
+        let out = buffer.get_mut(..self.len)?;
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = self.get(i).unwrap();
+        }
+        Some(out)
+    }
+}
