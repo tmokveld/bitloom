@@ -84,44 +84,82 @@ impl PackedDna {
         self.validity.clear();
         self.len = record.len();
         self.payload.reserve_exact(self.len.div_ceil(4));
-        let (words, tail) = record.as_chunks::<32>();
-        // Only the first break changes the storage decision. After it,
-        // append both planes without branching on every word's contents.
-        let mut remaining = words.iter();
-        for (i, word) in remaining.by_ref().enumerate() {
+        #[cfg(feature = "simd")]
+        let rest = if SIMD {
+            self.blocks(record, simd::pack64)
+        } else {
+            record
+        };
+        #[cfg(not(feature = "simd"))]
+        let rest = record;
+        let tail = self.blocks(rest, |word| {
             let (bits, valid) = pack(word);
-            self.payload.extend_from_slice(&bits.to_be_bytes());
-            if valid != u32::MAX {
-                self.append_flags(4 * i, valid, 4);
-                break;
-            }
+            (bits.to_be_bytes(), valid.to_le_bytes())
+        });
+        let n = tail.len();
+        if n == 0 {
+            return;
         }
-        for word in remaining {
-            let (bits, valid) = pack(word);
-            self.payload.extend_from_slice(&bits.to_be_bytes());
-            self.validity.extend_from_slice(&valid.to_le_bytes());
-        }
-        if !tail.is_empty() {
+        let (bits, valid) = if let Some(last) = record.last_chunk() {
+            // The last full load overlaps already packed bases. Discard
+            // that prefix in opposite directions, zeroing both unused tails.
+            let (bits, valid) = pack(last);
+            (bits << (2 * (32 - n)), valid >> (32 - n))
+        } else {
             let mut last = [0; 32];
-            last[..tail.len()].copy_from_slice(tail);
-            let (bits, valid) = pack(&last);
-            self.payload
-                .extend_from_slice(&bits.to_be_bytes()[..tail.len().div_ceil(4)]);
-            if valid != (1 << tail.len()) - 1 || !self.validity.is_empty() {
-                self.append_flags(4 * words.len(), valid, tail.len().div_ceil(8));
+            if n >= 16 {
+                // Two fixed-size copies cover a short record. Any overlap
+                // writes the same bytes twice and never reaches the padding.
+                last[..16].copy_from_slice(&tail[..16]);
+                last[n - 16..n].copy_from_slice(&tail[n - 16..]);
+            } else {
+                last[..n].copy_from_slice(tail);
             }
+            pack(&last)
+        };
+        self.payload
+            .extend_from_slice(&bits.to_be_bytes()[..n.div_ceil(4)]);
+        if valid != (1 << n) - 1 || !self.validity.is_empty() {
+            self.append_flags((self.len - n) / 8, &valid.to_le_bytes()[..n.div_ceil(8)]);
         }
     }
 
+    // Only the first break changes the storage decision. Once a bitmap
+    // exists, append both planes without inspecting each block's flags.
     #[inline]
-    fn append_flags(&mut self, offset: usize, flags: u32, count: usize) {
+    fn blocks<'a, const N: usize, const D: usize, const V: usize>(
+        &mut self,
+        record: &'a [u8],
+        encode: impl Fn(&[u8; N]) -> ([u8; D], [u8; V]),
+    ) -> &'a [u8] {
+        let (blocks, tail) = record.as_chunks::<N>();
+        let mut remaining = blocks.iter();
+        if self.validity.is_empty() {
+            for (i, block) in remaining.by_ref().enumerate() {
+                let (digits, flags) = encode(block);
+                self.payload.extend_from_slice(&digits);
+                if flags != [0xff; V] {
+                    self.append_flags((self.len - record.len()) / 8 + i * V, &flags);
+                    break;
+                }
+            }
+        }
+        for block in remaining {
+            let (digits, flags) = encode(block);
+            self.payload.extend_from_slice(&digits);
+            self.validity.extend_from_slice(&flags);
+        }
+        tail
+    }
+
+    #[inline]
+    fn append_flags(&mut self, offset: usize, flags: &[u8]) {
         if self.validity.is_empty() {
             // The first break certifies that all earlier words were clean.
             self.validity.reserve_exact(self.len.div_ceil(8));
             self.validity.resize(offset, 0xff);
         }
-        self.validity
-            .extend_from_slice(&flags.to_le_bytes()[..count]);
+        self.validity.extend_from_slice(flags);
     }
 
     /// Number of positions, including invalid bases.

@@ -82,6 +82,23 @@ fn every_byte_in_every_lane_and_partial_word() {
 }
 
 #[test]
+fn breaks_across_full_blocks_and_overlapping_tails() {
+    let mut dna = PackedDna::default();
+    let mut bytes: [u8; 191] = std::array::from_fn(|i| b"tGCaCT"[i % 6]);
+    for n in 128..=bytes.len() {
+        for i in [0, 63, 64, 127, n - 32, n - 1] {
+            let old = bytes[i];
+            bytes[i] = 0xff;
+            dna.repack(&bytes[..n]);
+            check_image(&dna, &bytes[..n]);
+            bytes[i] = old;
+        }
+        dna.repack(&bytes[..n]);
+        check_image(&dna, &bytes[..n]);
+    }
+}
+
+#[test]
 fn nested_ranges_are_relative_and_bounded() {
     let input = b"tttACGNaTg?GtcTT";
     let dna = PackedDna::encode(input);

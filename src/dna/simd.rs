@@ -60,3 +60,20 @@ pub(super) fn pack(bytes: &[u8; 32]) -> (u64, u32) {
         u32::from_le_bytes(flags.to_array()[4..8].try_into().unwrap()),
     )
 }
+
+// Four input vectors fill a complete vector of payload bytes. The flags
+// need one more reduction; the two halves of its result are identical.
+#[inline]
+pub(super) fn pack64(bytes: &[u8; 64]) -> ([u8; 16], [u8; 8]) {
+    let [a, b, c, d]: [[u8; 16]; 4] = bytes.as_chunks::<16>().0.try_into().unwrap();
+    let (a, va) = weighted(a);
+    let (b, vb) = weighted(b);
+    let (c, vc) = weighted(c);
+    let (d, vd) = weighted(d);
+    let digits = adjacent(adjacent(a, b), adjacent(c, d));
+    let flags = adjacent(adjacent(va, vb), adjacent(vc, vd));
+    (
+        digits.to_array(),
+        adjacent(flags, flags).to_array()[..8].try_into().unwrap(),
+    )
+}
