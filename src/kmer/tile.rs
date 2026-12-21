@@ -59,8 +59,8 @@ impl Tile {
         };
         if clean {
             #[cfg(feature = "simd")]
-            if !BOTH && crate::dna::SIMD {
-                pairs(pos, f, mask, visit);
+            if crate::dna::SIMD {
+                pairs::<BOTH>(pos, f, r, mask, visit);
                 return;
             }
             eight(pos, f, r, mask, visit);
@@ -121,28 +121,51 @@ fn eight(pos: usize, f: u128, r: u128, mask: u64, visit: &mut impl FnMut(usize, 
 #[cfg(feature = "simd")]
 use wide::u64x2;
 
-// Pair consecutive starts. Advance both by four bits, emitting the even
-// lane first. Literal offsets keep every cross-word shift constant.
+// With both strands, use the scalar shifts for the first half. Pairing
+// the whole tile helps sums but penalizes ordered folds and stores.
+// Forward-only scans pair all starts and the zero reverse source folds away.
 #[cfg(feature = "simd")]
 #[inline(always)]
-fn pairs(pos: usize, f: u128, mask: u64, visit: &mut impl FnMut(usize, u64, u64)) {
-    let (hi, lo) = ((f >> 64) as u64, f as u64);
-    let head = u64x2::from_array([hi, (hi << 2) | (lo >> 62)]);
-    let tail = u64x2::from_array([lo, lo << 2]);
+fn pairs<const BOTH: bool>(
+    pos: usize,
+    f: u128,
+    r: u128,
+    mask: u64,
+    visit: &mut impl FnMut(usize, u64, u64),
+) {
+    if BOTH {
+        eight(pos, f, r, mask, visit);
+        eight(pos + 8, f << 16, r >> 16, mask, visit);
+    }
+    // Lane one starts a base later. Each pair advances both lanes
+    // by four bits, in opposite directions for the two strands.
+    let (fh, fl) = ((f >> 64) as u64, f as u64);
+    let (rl, rh) = (r as u64, (r >> 64) as u64);
+    let head = u64x2::from_array([fh, (fh << 2) | (fl >> 62)]);
+    let tail = u64x2::from_array([fl, fl << 2]);
+    let rev = u64x2::from_array([rl, (rl >> 2) | (rh << 62)]);
+    let next = u64x2::from_array([rh, rh >> 2]);
     let mask = u64x2::splat(mask);
     let mut pair = |i: usize| {
         let shift = 4 * i;
-        let words = if i == 0 {
-            head
+        let (forward, reverse) = if i == 0 {
+            (head, rev)
         } else {
-            (head << shift) | (tail >> (64 - shift))
+            (
+                (head << shift) | (tail >> (64 - shift)),
+                (rev >> shift) | (next << (64 - shift)),
+            )
         };
-        let [a, b] = (words & mask).to_array();
-        visit(pos + 2 * i, a, 0);
-        visit(pos + 2 * i + 1, b, 0);
+        let [f0, f1] = (forward & mask).to_array();
+        let [r0, r1] = (reverse & mask).to_array();
+        visit(pos + 2 * i, f0, r0);
+        visit(pos + 2 * i + 1, f1, r1);
     };
     macro_rules! lanes {
         ($($i:literal),+) => { $(pair($i);)+ };
     }
-    lanes!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    if !BOTH {
+        lanes!(0, 1, 2, 3, 4, 5, 6, 7);
+    }
+    lanes!(8, 9, 10, 11, 12, 13, 14, 15);
 }
