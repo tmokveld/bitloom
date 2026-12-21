@@ -85,12 +85,21 @@ impl PackedDna {
         self.len = record.len();
         self.payload.reserve_exact(self.len.div_ceil(4));
         let (words, tail) = record.as_chunks::<32>();
-        for (i, word) in words.iter().enumerate() {
+        // Only the first break changes the storage decision. After it,
+        // append both planes without branching on every word's contents.
+        let mut remaining = words.iter();
+        for (i, word) in remaining.by_ref().enumerate() {
             let (bits, valid) = pack(word);
             self.payload.extend_from_slice(&bits.to_be_bytes());
-            if valid != u32::MAX || !self.validity.is_empty() {
+            if valid != u32::MAX {
                 self.append_flags(4 * i, valid, 4);
+                break;
             }
+        }
+        for word in remaining {
+            let (bits, valid) = pack(word);
+            self.payload.extend_from_slice(&bits.to_be_bytes());
+            self.validity.extend_from_slice(&valid.to_le_bytes());
         }
         if !tail.is_empty() {
             let mut last = [0; 32];
