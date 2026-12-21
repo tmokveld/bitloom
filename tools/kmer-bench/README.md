@@ -26,12 +26,20 @@ Record the revision, CPU, compiler and `RUSTFLAGS` with the CSV. The bench profi
 | `canonical-fold` | Perform the same canonical reduction via `Iterator::fold`. |
 | `batch` | Call `DnaKmerScanner::scan` for positions and forward words. |
 | `canonical-batch` | Call `scan_canonical` for positions, canonical keys and strand. |
+| `both-batch` | Call `scan_both` for the position and both words. |
+| `build` | Allocate, pack and drop a record. No hits, so both window fields are blank. |
+| `build-forward` | Allocate, pack, scan forward and drop the record. |
+| `packed-forward` | Visit positioned forward words in a resident packed record. |
+| `packed-canonical` | Visit positioned canonical keys and strands in a resident packed record. |
+| `packed-both` | Visit each position and both words in a resident packed record. |
 
 The batch rows reuse one scanner per k and workload, constructed outside the clock. Compare them to the corresponding fold rows in the same launch. Without `--features simd` the batch rows call the scalar fold, so they also give a control for callback overhead.
 
+`packed-*` borrows an independently packed image per record. Construction is **outside** those clocks. Compare `build-forward` with `batch` for one complete forward pass starting with ASCII. The `build` row includes destruction; it is repeated under each k label even though the representation does not depend on k. For both-strand rows the checksum includes both words; the preflight checks both orientations at each position before timing.
+
 Each pass folds keys and record-relative starts into a wrapping checksum, also including strand for canonical scans. Inputs, k and results pass through `black_box`. There is no output vector. Before timing, the harness checks the complete fold and batch streams against `next()`, checks all positions and words against re-encoding, compares canonical choices with a separately complemented byte sequence and checks all reductions. The library tests supply the independent packing oracle.
 
-For each operation the harness warms up by doubling the number of passes until a sample takes at least 4 ms. It then rotates operation order over nine rounds and reports rates from the median elapsed time. `Mbase/s` counts millions of **input bytes** per second, including invalid bytes and incomplete windows. `Mkey/s` counts millions of **emitted words** per second. Neither includes data generation, validation, parsing or I/O.
+For each operation the harness warms up by doubling the number of passes until a sample takes at least 4 ms. It then rotates operation order over thirteen rounds and reports rates from the median elapsed time. `Mbase/s` counts millions of **logical positions** per second, including invalid bytes and incomplete windows, not packed bytes read. `Mkey/s` counts millions of **emitted windows** per second, once per pair for both-strand scans. Neither includes data generation, validation, parsing or I/O.
 
 ## Fixed workloads
 
