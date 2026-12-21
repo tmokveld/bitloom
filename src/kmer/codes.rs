@@ -2,7 +2,7 @@ use super::{Error, Strand, checked_k, choose};
 use crate::block::Block;
 use crate::dna::Record;
 use crate::format::{AcgtMsb, Format};
-use crate::window::{LANES, Pair, STARTS, Span, low, runs, tiles};
+use crate::window::{LANES, Pair, STARTS, Tile, tiles};
 use core::marker::PhantomData;
 
 /// Whole-record k-mer scans that emit bare codes in any [`Format`], one at
@@ -61,13 +61,27 @@ impl<F: Format> CodeScanner<F> {
     /// increasing order.
     #[inline]
     pub fn scan<'a>(&self, record: impl Into<Record<'a>>, mut visit: impl FnMut(usize, u64)) {
-        self.words::<false>(record.into(), |pos, code, _| visit(pos, code));
+        let pad = self.pad();
+        self.words::<false>(
+            record.into(),
+            #[inline(always)]
+            |pos, f, _| visit(pos, f >> pad),
+        );
     }
 
     /// Visit `(start, forward, reverse_complement)` for the same windows.
     #[inline]
-    pub fn scan_both<'a>(&self, record: impl Into<Record<'a>>, visit: impl FnMut(usize, u64, u64)) {
-        self.words::<true>(record.into(), visit);
+    pub fn scan_both<'a>(
+        &self,
+        record: impl Into<Record<'a>>,
+        mut visit: impl FnMut(usize, u64, u64),
+    ) {
+        let pad = self.pad();
+        self.words::<true>(
+            record.into(),
+            #[inline(always)]
+            |pos, f, r| visit(pos, f >> pad, r >> pad),
+        );
     }
 
     /// Visit `(start, code, strand)` with the smaller of the two codes.
@@ -79,10 +93,16 @@ impl<F: Format> CodeScanner<F> {
         record: impl Into<Record<'a>>,
         mut visit: impl FnMut(usize, u64, Strand),
     ) {
-        self.words::<true>(record.into(), |pos, forward, reverse| {
-            let (code, strand) = choose(forward, reverse);
-            visit(pos, code, strand);
-        });
+        let pad = self.pad();
+        self.words::<true>(
+            record.into(),
+            #[inline(always)]
+            |pos, f, r| {
+                // Bits below the window can only decide between equal codes.
+                let code = f.min(r) >> pad;
+                visit(pos, code, choose(f >> pad, r >> pad).1);
+            },
+        );
     }
 
     /// Visit the codes of eight starts at a time, in increasing order.
@@ -98,9 +118,15 @@ impl<F: Format> CodeScanner<F> {
     /// ```
     #[inline]
     pub fn blocks<'a>(&self, record: impl Into<Record<'a>>, mut visit: impl FnMut(&Block)) {
-        self.groups::<false>(record.into(), |start, live, codes, _| {
-            visit(&Block { start, live, codes });
-        });
+        let pad = self.pad();
+        self.groups::<false>(
+            record.into(),
+            #[inline(always)]
+            |start, live, f, _, first| {
+                let codes = gather(|i| f.pair(first + i).shr(pad));
+                visit(&Block { start, live, codes });
+            },
+        );
     }
 
     /// Visit `(forward, reverse_complement)` blocks for the same starts.
@@ -111,11 +137,17 @@ impl<F: Format> CodeScanner<F> {
         record: impl Into<Record<'a>>,
         mut visit: impl FnMut(&Block, &Block),
     ) {
-        self.groups::<true>(record.into(), |start, live, codes, reverse| {
-            let forward = Block { start, live, codes };
-            let codes = reverse;
-            visit(&forward, &Block { start, live, codes });
-        });
+        let pad = self.pad();
+        self.groups::<true>(
+            record.into(),
+            #[inline(always)]
+            |start, live, f, r, first| {
+                let codes = gather(|i| f.pair(first + i).shr(pad));
+                let forward = Block { start, live, codes };
+                let codes = gather(|i| r.pair(first + i).shr(pad));
+                visit(&forward, &Block { start, live, codes });
+            },
+        );
     }
 
     /// Visit blocks of canonical codes, see [`Self::scan_canonical`].
@@ -125,75 +157,72 @@ impl<F: Format> CodeScanner<F> {
         record: impl Into<Record<'a>>,
         mut visit: impl FnMut(&Block),
     ) {
-        self.groups::<true>(record.into(), |start, live, forward, reverse| {
-            let codes = core::array::from_fn(|j| forward[j].min(reverse[j]));
-            visit(&Block { start, live, codes });
-        });
+        let pad = self.pad();
+        self.groups::<true>(
+            record.into(),
+            #[inline(always)]
+            |start, live, f, r, first| {
+                let codes = gather(|i| f.pair(first + i).min(r.pair(first + i)).shr(pad));
+                visit(&Block { start, live, codes });
+            },
+        );
     }
 
+    /// Unused low bits of a window that ends at the top of its word.
     #[inline(always)]
-    pub(super) fn words<const BOTH: bool>(
-        &self,
-        record: Record<'_>,
-        mut visit: impl FnMut(usize, u64, u64),
-    ) {
-        let k = self.k();
-        let span = Span::new(k);
-        let needed = low(STARTS - 1 + k);
-        tiles(record, k, |pos, tile| {
-            let forward = tile.forward::<F>();
-            let reverse = tile.reverse::<F>();
-            if tile.flags & needed == needed {
-                for i in 0..STARTS / 2 {
-                    let [f0, f1] = forward.pair(span, i).get();
-                    let [r0, r1] = if BOTH {
-                        reverse.pair(span, i).get()
-                    } else {
-                        [0; 2]
-                    };
-                    visit(pos + 2 * i, f0, r0);
-                    visit(pos + 2 * i + 1, f1, r1);
-                }
-                return;
-            }
-            let mut live = runs(tile.flags, k);
-            while live != 0 {
-                let j = live.trailing_zeros() as usize;
-                let r = if BOTH { reverse.window(span, j) } else { 0 };
-                visit(pos + j, forward.window(span, j), r);
-                live &= live - 1;
-            }
-        });
+    fn pad(&self) -> u32 {
+        64 - 2 * u32::from(self.k)
     }
 
+    // Each live start with its windows, not yet moved to the low bits.
+    #[inline(always)]
+    fn words<const BOTH: bool>(&self, record: Record<'_>, mut visit: impl FnMut(usize, u64, u64)) {
+        tiles::<F, BOTH>(
+            record,
+            self.k(),
+            #[inline(always)]
+            |pos, mut live, f, r| {
+                let reverse = |j| if BOTH { r.word(j) } else { 0 };
+                if live == u32::MAX {
+                    // Two short loops, so that the inner one has a constant
+                    // plane per step even if the outer one is not unrolled.
+                    for row in 0..STARTS / 4 {
+                        for r in 0..4 {
+                            let j = 4 * row + r;
+                            visit(pos + j, f.word(j), reverse(j));
+                        }
+                    }
+                    return;
+                }
+                while live != 0 {
+                    let j = live.trailing_zeros() as usize;
+                    visit(pos + j, f.word(j), reverse(j));
+                    live &= live - 1;
+                }
+            },
+        );
+    }
+
+    // Eight starts with a hit, as the first of four pairs in their tiles.
     #[inline(always)]
     fn groups<const BOTH: bool>(
         &self,
         record: Record<'_>,
-        mut visit: impl FnMut(usize, u8, [u64; LANES], [u64; LANES]),
+        mut visit: impl FnMut(usize, u8, Tile<'_>, Tile<'_>, usize),
     ) {
-        let k = self.k();
-        let span = Span::new(k);
-        let needed = low(STARTS - 1 + k);
-        tiles(record, k, |pos, tile| {
-            let forward = tile.forward::<F>();
-            let reverse = tile.reverse::<F>();
-            let clean = tile.flags & needed == needed;
-            let live = if clean { u32::MAX } else { runs(tile.flags, k) };
-            for g in 0..STARTS / LANES {
-                let lanes =
-                    |plane: &crate::window::Plane| gather(|i| plane.pair(span, LANES / 2 * g + i));
-                let live = if clean {
-                    u8::MAX
-                } else {
-                    (live >> (LANES * g)) as u8
-                };
-                if live != 0 {
-                    let r = if BOTH { lanes(&reverse) } else { [0; LANES] };
-                    visit(pos + LANES * g, live, lanes(&forward), r);
+        tiles::<F, BOTH>(
+            record,
+            self.k(),
+            #[inline(always)]
+            |pos, live, f, r| {
+                for g in 0..STARTS / LANES {
+                    let live = (live >> (LANES * g)) as u8;
+                    if live != 0 {
+                        visit(pos + LANES * g, live, f, r, LANES / 2 * g);
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 }
 

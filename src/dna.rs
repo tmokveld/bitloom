@@ -22,6 +22,7 @@ mod codes;
 mod simd;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
 mod words;
 pub use codes::{pack_codes, pack_codes_trusted};
 
@@ -65,6 +66,47 @@ pub(crate) fn pack(bytes: &[u8; 32]) -> (u64, u32) {
     (payload, valid)
 }
 
+/// Pack 128 bases, first base high. Without `CHECK` every byte counts as
+/// valid and other bytes than the letters give any digit.
+#[inline(always)]
+fn pack128<const CHECK: bool>(bytes: &[u8; 128]) -> ([u64; 4], [u64; 2]) {
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    return simd::pack128::<CHECK>(bytes);
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
+    {
+        let blocks = [0, 1, 2, 3].map(|i| pack(&bytes.as_chunks().0[i]));
+        let join = |i: usize| match CHECK {
+            true => u64::from(blocks[i].1) | u64::from(blocks[i + 1].1) << 32,
+            false => u64::MAX,
+        };
+        (blocks.map(|block| block.0), [join(0), join(2)])
+    }
+}
+
+/// Pack a text into 32 bases per digit word and 64 per flag word. Digits
+/// and flags past its end are zero. Both slices cover the same bases.
+#[inline(always)]
+pub(crate) fn pack_blocks<const CHECK: bool>(text: &[u8], digits: &mut [u64], flags: &mut [u64]) {
+    debug_assert!(digits.len() == 2 * flags.len() && text.len() <= 64 * flags.len());
+    let (blocks, rest) = text.as_chunks::<128>();
+    let mut out = digits.chunks_mut(4).zip(flags.chunks_mut(2));
+    for (block, (digits, flags)) in blocks.iter().zip(&mut out) {
+        let (d, f) = pack128::<CHECK>(block);
+        digits.copy_from_slice(&d);
+        flags.copy_from_slice(&f);
+    }
+    let mut last = [0; 128];
+    last[..rest.len()].copy_from_slice(rest);
+    let mut rest = rest.len();
+    for (digits, flags) in out {
+        let (d, f) = pack128::<CHECK>(&last);
+        let live = [0, 64].map(|n| crate::window::low(rest.saturating_sub(n)));
+        digits.copy_from_slice(&d[..digits.len()]);
+        flags.copy_from_slice(&[f[0] & live[0], f[1] & live[1]][..flags.len()]);
+        (last, rest) = ([0; 128], 0);
+    }
+}
+
 /// Owned DNA in sequence order. The payload uses `ceil(len/4)` bytes,
 /// plus `ceil(len/8)` bytes of validity only if there is a break. No guard
 /// bytes or reverse strand are stored. See [`Self::view`] for access.
@@ -100,9 +142,9 @@ impl PackedDna {
     /// Replace the record as [`Self::encode_trusted`] does, reusing the
     /// payload allocation.
     pub fn repack_trusted(&mut self, record: &[u8]) {
-        self.payload.clear();
         self.validity.clear();
         self.len = record.len();
+        // Every byte is overwritten.
         self.payload.resize(self.len.div_ceil(4), 0);
         codes::fill_trusted::<crate::format::AcgtMsb>(record, &mut self.payload);
     }
@@ -133,14 +175,13 @@ impl PackedDna {
         self.validity.clear();
         self.len = record.len();
         self.payload.reserve_exact(self.len.div_ceil(4));
-        #[cfg(feature = "simd")]
-        let rest = if VECTORS {
-            self.blocks(record, simd::pack64)
-        } else {
-            record
-        };
-        #[cfg(not(feature = "simd"))]
-        let rest = record;
+        let rest = self.blocks(record, |block| {
+            let (digits, flags) = pack128::<true>(block);
+            (
+                codes::bytes::<32, 4>(digits.map(u64::to_be_bytes)),
+                codes::bytes::<16, 2>(flags.map(u64::to_le_bytes)),
+            )
+        });
         let tail = self.blocks(rest, |word| {
             let (bits, valid) = pack(word);
             (bits.to_be_bytes(), valid.to_le_bytes())
@@ -286,6 +327,15 @@ impl Record<'_> {
     /// Whether the record contains no positions.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Whether it is known without a scan that there are no breaks.
+    pub(crate) fn is_clean(&self) -> bool {
+        match self {
+            Self::Ascii(_) => false,
+            Self::Trusted(_) => true,
+            Self::Packed(view) => view.validity.is_empty(),
+        }
     }
 }
 

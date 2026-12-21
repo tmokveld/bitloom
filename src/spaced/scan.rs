@@ -1,31 +1,30 @@
 use super::network::{Network, STAGES};
 use super::{Error, Mask, StrandPolicy};
 use crate::block::Block;
-use crate::dna::{PackedDna, Record};
+use crate::dna::Record;
 use crate::format::{AcgtMsb, Format, lsb};
 use crate::kmer::{Strand, choose, gather};
-use crate::window::{LANES, Pair, Plane, Reader, STARTS, Span, Tile, low, tiles};
+use crate::window::{Chunk, LANES, STARTS, TILES, low};
 use core::marker::PhantomData;
 
 /// Kept bases within one word of the window. The two strands start at
-/// different input positions, but share the network.
+/// different input positions and see the word at different places.
 #[derive(Clone, Debug)]
 struct Piece {
-    span: Span,
-    network: Network,
     /// Places left of the bases that this piece contributes, in bits.
     place: u32,
     forward: Side,
     reverse: Side,
 }
 
-/// Where one strand of a piece reads the record.
+/// One strand of a piece.
 #[derive(Clone, Copy, Debug)]
 struct Side {
     /// Index into the distinct load offsets of the scanner.
     load: usize,
     /// Kept input positions, relative to the load.
     kept: u32,
+    network: Network,
 }
 
 #[derive(Clone, Debug)]
@@ -41,8 +40,8 @@ struct Kernel {
 /// `u64` words of [`Mask::weight`] bases in the format `F`. The `blocks`
 /// methods hand over eight starts of one mask at a time.
 ///
-/// Masks of span 32 or less need no allocation while scanning, unless the
-/// set has more than 16. The scanner can be shared between threads.
+/// A set of up to 16 masks of span 32 or less needs no allocation while
+/// scanning. The scanner can be shared between threads.
 #[derive(Clone, Debug)]
 pub struct SpacedScanner<F: Format = AcgtMsb> {
     masks: Box<[Mask]>,
@@ -81,24 +80,6 @@ impl SpacedScanner {
     }
 }
 
-/// One strand of all masks at a tile, with their live starts.
-trait Source {
-    fn code<const DEPTH: usize>(&self, kernel: &Kernel, reverse: bool, i: usize) -> Pair;
-    fn live(&self, kernel: &Kernel, reverse: bool) -> u32;
-}
-
-/// All windows lie within one tile.
-struct Near {
-    forward: Plane,
-    reverse: Plane,
-    flags: u64,
-}
-
-/// Wide windows, assembled from the tiles at each load offset.
-struct Far<'a> {
-    loads: &'a [(Plane, Plane, u64)],
-}
-
 // Starts whose kept positions all have a set flag.
 #[inline(always)]
 fn eligible(flags: u64, mut kept: u32) -> u32 {
@@ -114,61 +95,60 @@ fn eligible(flags: u64, mut kept: u32) -> u32 {
     live
 }
 
-impl Source for Near {
+impl Kernel {
     #[inline(always)]
-    fn code<const DEPTH: usize>(&self, kernel: &Kernel, reverse: bool, i: usize) -> Pair {
-        let piece = &kernel.pieces[0];
-        let plane = if reverse {
+    fn live(&self, chunks: &[Chunk], t: usize, reverse: bool) -> u32 {
+        self.pieces.iter().fold(u32::MAX, |live, piece| {
+            let side = piece.side(reverse);
+            live & eligible(chunks[side.load].flags(t), side.kept)
+        })
+    }
+
+    /// The codes at eight starts, from pair `first` of tile `t`. A kernel
+    /// that is `NEAR` has a single piece at load zero.
+    #[inline(always)]
+    fn codes<F: Format, const NEAR: bool, const DEPTH: usize>(
+        &self,
+        chunks: &[Chunk],
+        t: usize,
+        first: usize,
+        reverse: bool,
+    ) -> [u64; LANES] {
+        let pairs = |side: &Side| {
+            let chunk = &chunks[if NEAR { 0 } else { side.load }];
+            let tile = if reverse {
+                chunk.reverse::<F>(t)
+            } else {
+                chunk.forward::<F>(t)
+            };
+            let network = side.network;
+            [0, 1, 2, 3].map(|i| network.gather::<DEPTH>(tile.pair(first + i)))
+        };
+        let (head, rest) = self.pieces.split_first().expect("a mask keeps a base");
+        let mut codes = pairs(head.side(reverse));
+        if !NEAR {
+            codes = codes.map(|code| code.shl(head.place));
+            for piece in rest {
+                let more = pairs(piece.side(reverse));
+                for (code, more) in codes.iter_mut().zip(more) {
+                    *code = code.or(more.shl(piece.place));
+                }
+            }
+        }
+        gather(|i| codes[i])
+    }
+}
+
+impl Piece {
+    #[inline(always)]
+    fn side(&self, reverse: bool) -> &Side {
+        if reverse {
             &self.reverse
         } else {
             &self.forward
-        };
-        piece.network.gather::<DEPTH>(plane.pair(piece.span, i))
-    }
-
-    #[inline(always)]
-    fn live(&self, kernel: &Kernel, reverse: bool) -> u32 {
-        let piece = &kernel.pieces[0];
-        let side = if reverse {
-            piece.reverse
-        } else {
-            piece.forward
-        };
-        eligible(self.flags, side.kept)
-    }
-}
-
-impl Source for Far<'_> {
-    #[inline(always)]
-    fn code<const DEPTH: usize>(&self, kernel: &Kernel, reverse: bool, i: usize) -> Pair {
-        let mut code = Pair::splat(0);
-        for piece in &kernel.pieces {
-            let plane = if reverse {
-                &self.loads[piece.reverse.load].1
-            } else {
-                &self.loads[piece.forward.load].0
-            };
-            let kept = piece.network.gather::<DEPTH>(plane.pair(piece.span, i));
-            code = code.or(kept.shl(piece.place));
         }
-        code
-    }
-
-    #[inline(always)]
-    fn live(&self, kernel: &Kernel, reverse: bool) -> u32 {
-        kernel.pieces.iter().fold(u32::MAX, |live, piece| {
-            let side = if reverse {
-                piece.reverse
-            } else {
-                piece.forward
-            };
-            live & eligible(self.loads[side.load].2, side.kept)
-        })
     }
 }
-
-/// Starts packed at a time from ASCII, for spans that exceed one tile.
-const CHUNK: usize = 4096;
 
 /// Sets up to this size keep their pending codes on the stack.
 const INLINE: usize = 16;
@@ -195,7 +175,10 @@ impl<F: Format> SpacedScanner<F> {
         let kernels: Box<[_]> = masks.iter().map(|m| compile::<F>(m, &mut load)).collect();
         let pieces = kernels.iter().flat_map(|k| &k.pieces);
         Self {
-            depth: pieces.map(|p| p.network.depth()).max().unwrap_or(0),
+            depth: pieces
+                .map(|p| p.forward.network.depth().max(p.reverse.network.depth()))
+                .max()
+                .unwrap_or(0),
             shortest: masks.iter().map(Mask::span).min().unwrap_or(1),
             longest: masks.iter().map(Mask::span).max().unwrap_or(1),
             masks,
@@ -339,7 +322,24 @@ impl<F: Format> SpacedScanner<F> {
         record: Record<'_>,
         mut visit: impl FnMut(usize, usize, u64, u64, (bool, bool)),
     ) {
+        let mut emit = |start: usize, mask: usize, group: &Group, j: usize| {
+            let live = (group.live.0 >> j & 1 != 0, group.live.1 >> j & 1 != 0);
+            if live.0 || live.1 {
+                visit(start + j, mask, group.forward[j], group.reverse[j], live);
+            }
+        };
         let masks = self.kernels.len();
+        if masks == 1 {
+            return self.groups::<REVERSE>(
+                record,
+                #[inline(always)]
+                |start, mask, group| {
+                    for j in 0..LANES {
+                        emit(start, mask, group, j);
+                    }
+                },
+            );
+        }
         let mut inline = [Group::default(); INLINE];
         let mut heap = Vec::new();
         let pending = if masks <= INLINE {
@@ -348,20 +348,21 @@ impl<F: Format> SpacedScanner<F> {
             heap.resize(masks, Group::default());
             &mut heap[..]
         };
-        self.all::<REVERSE>(record, |start, mask, group| {
-            pending[mask] = *group;
-            if mask + 1 != masks {
-                return;
-            }
-            for j in 0..LANES {
-                for (mask, group) in pending.iter().enumerate() {
-                    let live = (group.live.0 >> j & 1 != 0, group.live.1 >> j & 1 != 0);
-                    if live.0 || live.1 {
-                        visit(start + j, mask, group.forward[j], group.reverse[j], live);
+        self.all::<REVERSE>(
+            record,
+            #[inline(always)]
+            |start, mask, group| {
+                pending[mask] = *group;
+                if mask + 1 != masks {
+                    return;
+                }
+                for j in 0..LANES {
+                    for (mask, group) in pending.iter().enumerate() {
+                        emit(start, mask, group, j);
                     }
                 }
-            }
-        });
+            },
+        );
     }
 
     #[inline(always)]
@@ -370,11 +371,15 @@ impl<F: Format> SpacedScanner<F> {
         record: Record<'_>,
         mut visit: impl FnMut(usize, usize, &Group),
     ) {
-        self.all::<REVERSE>(record, |start, mask, group| {
-            if group.live != (0, 0) {
-                visit(start, mask, group);
-            }
-        });
+        self.all::<REVERSE>(
+            record,
+            #[inline(always)]
+            |start, mask, group| {
+                if group.live != (0, 0) {
+                    visit(start, mask, group);
+                }
+            },
+        );
     }
 
     // Every mask at every group of eight starts, with or without a hit.
@@ -382,105 +387,65 @@ impl<F: Format> SpacedScanner<F> {
     fn all<const REVERSE: bool>(
         &self,
         record: Record<'_>,
-        mut visit: impl FnMut(usize, usize, &Group),
+        visit: impl FnMut(usize, usize, &Group),
     ) {
+        if self.longest > 32 {
+            let mut chunks = vec![Chunk::EMPTY; self.loads.len()];
+            return self.drive::<REVERSE, false, STAGES>(record, &mut chunks, visit);
+        }
+        let mut chunk = [Chunk::EMPTY];
         match self.depth {
-            0..=3 => self.drive::<REVERSE, 3>(record, &mut visit),
-            4 => self.drive::<REVERSE, 4>(record, &mut visit),
-            _ => self.drive::<REVERSE, STAGES>(record, &mut visit),
+            0..=3 => self.drive::<REVERSE, true, 3>(record, &mut chunk, visit),
+            4 => self.drive::<REVERSE, true, 4>(record, &mut chunk, visit),
+            _ => self.drive::<REVERSE, true, STAGES>(record, &mut chunk, visit),
         }
     }
 
+    // As for contiguous windows, tiles without a break have their own loop.
     #[inline(always)]
-    fn drive<const REVERSE: bool, const DEPTH: usize>(
+    fn drive<const REVERSE: bool, const NEAR: bool, const DEPTH: usize>(
         &self,
         record: Record<'_>,
-        visit: &mut impl FnMut(usize, usize, &Group),
+        chunks: &mut [Chunk],
+        mut visit: impl FnMut(usize, usize, &Group),
     ) {
         let len = record.len();
-        if self.longest <= 32 {
-            tiles(record, self.shortest, |pos, tile| {
-                let near = Near {
-                    forward: tile.forward::<F>(),
-                    reverse: tile.reverse::<F>(),
-                    flags: tile.flags,
-                };
-                self.tile::<REVERSE, DEPTH>(&near, pos, len - pos, visit);
-            });
-            return;
-        }
-        match record {
-            Record::Packed(view) => {
-                self.far::<REVERSE, DEPTH>(Reader::new(view), 0, len, len, visit);
-            }
-            Record::Ascii(text) | Record::Trusted(text) => {
-                let trusted = matches!(record, Record::Trusted(_));
-                let mut dna = PackedDna::default();
-                for base in (0..len).step_by(CHUNK) {
-                    let end = len.min(base + CHUNK + self.longest - 1);
-                    if trusted {
-                        dna.repack_trusted(&text[base..end]);
-                    } else {
-                        dna.repack(&text[base..end]);
-                    }
-                    let reader = Reader::new(dna.view());
-                    let owned = CHUNK.min(len - base);
-                    self.far::<REVERSE, DEPTH>(reader, base, owned, len - base, visit);
+        let starts = |span| (len + 1).saturating_sub(span);
+        let clean = if record.is_clean() {
+            starts(self.longest) / STARTS
+        } else {
+            0
+        };
+        for i in 0..starts(self.shortest).div_ceil(STARTS) {
+            let (pos, t) = (STARTS * i, i % TILES);
+            if t == 0 {
+                for (chunk, offset) in chunks.iter_mut().zip(&self.loads) {
+                    chunk.fill::<F, REVERSE>(record, pos + offset, 32);
                 }
             }
-        }
-    }
-
-    // The first `owned` starts of a reader that begins at `base`.
-    #[inline(always)]
-    fn far<const REVERSE: bool, const DEPTH: usize>(
-        &self,
-        reader: Reader<'_>,
-        base: usize,
-        owned: usize,
-        left: usize,
-        visit: &mut impl FnMut(usize, usize, &Group),
-    ) {
-        let starts = owned.min((left + 1).saturating_sub(self.shortest));
-        let blank = Tile::default();
-        let blank = (blank.forward::<F>(), blank.reverse::<F>(), 0);
-        let mut loads = vec![blank; self.loads.len()];
-        for pos in (0..starts).step_by(STARTS) {
-            for (slot, offset) in loads.iter_mut().zip(&self.loads) {
-                let tile = reader.tile(pos + offset);
-                *slot = (tile.forward::<F>(), tile.reverse::<F>(), tile.flags);
-            }
-            let far = Far { loads: &loads };
-            self.tile::<REVERSE, DEPTH>(&far, base + pos, left - pos, visit);
-        }
-    }
-
-    // All masks at 32 starts, of which `left` bases remain in the record.
-    #[inline(always)]
-    fn tile<const REVERSE: bool, const DEPTH: usize>(
-        &self,
-        source: &impl Source,
-        pos: usize,
-        left: usize,
-        visit: &mut impl FnMut(usize, usize, &Group),
-    ) {
-        for g in 0..STARTS / LANES {
-            for (mask, kernel) in self.kernels.iter().enumerate() {
-                let fits = low((left + 1).saturating_sub(kernel.span)) as u32;
-                let live = |reverse| ((source.live(kernel, reverse) & fits) >> (LANES * g)) as u8;
-                let codes = |live: u8, reverse| {
-                    if live == 0 {
-                        return [0; LANES];
-                    }
-                    gather(|i| source.code::<DEPTH>(kernel, reverse, LANES / 2 * g + i))
-                };
-                let live = (live(false), if REVERSE { live(true) } else { 0 });
-                let group = Group {
-                    forward: codes(live.0, false),
-                    reverse: codes(live.1, true),
-                    live,
-                };
-                visit(pos + LANES * g, mask, &group);
+            for g in 0..STARTS / LANES {
+                for (mask, kernel) in self.kernels.iter().enumerate() {
+                    let live = |reverse| {
+                        if i < clean {
+                            return u8::MAX;
+                        }
+                        let fits = low(starts(kernel.span).saturating_sub(pos)) as u32;
+                        ((kernel.live(chunks, t, reverse) & fits) >> (LANES * g)) as u8
+                    };
+                    let codes = |live: u8, reverse| {
+                        if live == 0 {
+                            return [0; LANES];
+                        }
+                        kernel.codes::<F, NEAR, DEPTH>(chunks, t, LANES / 2 * g, reverse)
+                    };
+                    let live = (live(false), if REVERSE { live(true) } else { 0 });
+                    let group = Group {
+                        forward: codes(live.0, false),
+                        reverse: codes(live.1, true),
+                        live,
+                    };
+                    visit(pos + LANES * g, mask, &group);
+                }
             }
         }
     }
@@ -503,22 +468,23 @@ fn compile<F: Format>(mask: &Mask, load: &mut impl FnMut(usize) -> usize) -> Ker
         };
         let kept = here.iter().fold(0, |bits, o| bits | 1u32 << (o - first));
         let mirrored = kept.reverse_bits() >> (32 - len);
-        // The window keeps its last base lowest, or its first for LSB. The
-        // reversed window reads the same places from its own start.
-        let places = if lsb::<F>() { kept } else { mirrored };
+        // Loads have 32 bases. The first one is the highest pair of a
+        // forward MSB window and the lowest of a reverse one. For LSB it
+        // is the other way around.
+        let mut side = |offset, kept: u32, reverse: bool| {
+            let low = reverse != lsb::<F>();
+            let places = if low { kept } else { kept.reverse_bits() };
+            Side {
+                load: load(offset),
+                kept,
+                network: Network::new(places),
+            }
+        };
         let before = weight - offsets.len();
         pieces.push(Piece {
-            span: Span::new(len),
-            network: Network::new(places),
             place: 2 * if lsb::<F>() { before } else { rest.len() } as u32,
-            forward: Side {
-                load: load(first),
-                kept,
-            },
-            reverse: Side {
-                load: load(span - first - len),
-                kept: mirrored,
-            },
+            forward: side(first, kept, false),
+            reverse: side(span - first - len, mirrored, true),
         });
         offsets = rest;
     }

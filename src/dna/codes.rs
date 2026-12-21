@@ -1,12 +1,13 @@
 //! Packing to and from the codes of any format, outside the owned record.
-use super::{PackedDna, pack};
+use super::{PackedDna, pack128};
 use crate::format::{Format, convert, lsb};
 
-// One block of 32 bases in the byte order of F.
+/// Join the bytes of several words.
 #[inline(always)]
-fn encode<F: Format>(block: &[u8; 32]) -> ([u8; 8], [u8; 4]) {
-    let (digits, flags) = pack(block);
-    (to_bytes::<F>(digits), flags.to_le_bytes())
+pub(super) fn bytes<const N: usize, const W: usize>(words: [[u8; 8]; W]) -> [u8; N] {
+    let mut out = [0; N];
+    out.copy_from_slice(words.as_flattened());
+    out
 }
 
 // Both layouts keep base i in byte i / 4. Only the order inside a byte
@@ -31,29 +32,39 @@ fn from_bytes<F: Format>(bytes: [u8; 8]) -> u64 {
     convert::<F>(word, 32)
 }
 
-#[inline]
-fn fill<F: Format>(text: &[u8], codes: &mut [u8], mut flags: impl FnMut(usize, [u8; 4], usize)) {
-    let (blocks, rest) = text.as_chunks::<32>();
-    let (out, tail) = codes.as_chunks_mut::<8>();
+// Whole blocks, then one padded block. Digits and flags past the end are
+// zero. `flags` receives the first base and the flags of each block.
+#[inline(always)]
+fn fill<F: Format, const CHECK: bool>(
+    text: &[u8],
+    codes: &mut [u8],
+    mut flags: impl FnMut(usize, [u8; 16], usize),
+) {
+    let encode = |block: &[u8; 128]| {
+        let (digits, live) = pack128::<CHECK>(block);
+        let digits: [u8; 32] = bytes(digits.map(to_bytes::<F>));
+        (digits, bytes(live.map(u64::to_le_bytes)))
+    };
+    let (blocks, rest) = text.as_chunks::<128>();
+    let (out, tail) = codes.as_chunks_mut::<32>();
     for (i, (block, out)) in blocks.iter().zip(&mut *out).enumerate() {
-        let (digits, live) = encode::<F>(block);
+        let (digits, live) = encode(block);
         *out = digits;
-        flags(i, live, 32);
+        flags(i, live, 128);
     }
     if !rest.is_empty() {
-        let mut last = [0; 32];
+        let mut last = [0; 128];
         last[..rest.len()].copy_from_slice(rest);
-        let (digits, live) = encode::<F>(&last);
-        let bytes = rest.len().div_ceil(4);
-        // A partial block of 29 to 31 bases still fills eight bytes.
+        let (digits, live) = encode(&last);
+        // A partial block of 125 to 127 bases still fills 32 bytes.
         let out = out.get_mut(blocks.len()).map_or(tail, |full| &mut full[..]);
-        out[..bytes].copy_from_slice(&digits[..bytes]);
+        out.copy_from_slice(&digits[..rest.len().div_ceil(4)]);
         flags(blocks.len(), live, rest.len());
     }
 }
 
 pub(super) fn fill_trusted<F: Format>(text: &[u8], codes: &mut [u8]) {
-    fill::<F>(text, codes, |_, _, _| {});
+    fill::<F, false>(text, codes, |_, _, _| {});
 }
 
 fn sized(plane: &mut [u8], bytes: usize, what: &str) {
@@ -88,9 +99,9 @@ pub fn pack_codes<F: Format>(text: &[u8], codes: &mut [u8], validity: &mut [u8])
     sized(codes, text.len().div_ceil(4), "codes");
     sized(validity, text.len().div_ceil(8), "validity");
     let mut clean = true;
-    fill::<F>(text, codes, |i, live, n| {
-        clean &= u32::from_le_bytes(live) == u32::MAX >> (32 - n);
-        let out = &mut validity[4 * i..];
+    fill::<F, true>(text, codes, |i, live, n| {
+        clean &= u128::from_le_bytes(live) == u128::MAX >> (128 - n);
+        let out = &mut validity[16 * i..];
         if let Some(word) = out.first_chunk_mut() {
             *word = live;
         } else {

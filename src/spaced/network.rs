@@ -16,6 +16,7 @@ pub(super) struct Network {
 
 impl Network {
     /// Route the pairs of `kept`, bit j standing for pair j, to 0, 1, 2, ...
+    /// Other pairs of the word are dropped, whatever they hold.
     /// Resolving the low binary digits of each distance first never sends
     /// two kept pairs to the same place.
     pub(super) fn new(kept: u32) -> Self {

@@ -61,19 +61,111 @@ pub(super) fn pack(bytes: &[u8; 32]) -> (u64, u32) {
     )
 }
 
-// Four input vectors fill a complete vector of payload bytes. The flags
-// need one more reduction; the two halves of its result are identical.
-#[inline]
-pub(super) fn pack64(bytes: &[u8; 64]) -> ([u8; 16], [u8; 8]) {
-    let [a, b, c, d]: [[u8; 16]; 4] = bytes.as_chunks::<16>().0.try_into().unwrap();
-    let (a, va) = weighted(a);
-    let (b, vb) = weighted(b);
-    let (c, vc) = weighted(c);
-    let (d, vd) = weighted(d);
-    let digits = adjacent(adjacent(a, b), adjacent(c, d));
-    let flags = adjacent(adjacent(va, vb), adjacent(vc, vd));
-    (
-        digits.to_array(),
-        adjacent(flags, flags).to_array()[..8].try_into().unwrap(),
-    )
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+pub(super) use nibbles::pack128;
+
+/// Packing 128 bases with shifts and table lookups on whole vectors.
+///
+/// The first and second 64 bases share each byte, in its high and its low
+/// nibble. Every step then works on twice as many bases, and a last pair of
+/// nibble merges separates the two streams again.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod nibbles {
+    use wide::{ShuffleExt, u8x16};
+
+    #[inline(always)]
+    fn splat(byte: u8) -> u8x16 {
+        u8x16::splat(byte)
+    }
+
+    /// The lanes with even and with odd index.
+    #[inline(always)]
+    fn unzip(a: u8x16, b: u8x16) -> (u8x16, u8x16) {
+        let pick = |odd: usize| {
+            let (a, b) = (a.to_array(), b.to_array());
+            u8x16::from_array([
+                a[odd],
+                a[2 + odd],
+                a[4 + odd],
+                a[6 + odd],
+                a[8 + odd],
+                a[10 + odd],
+                a[12 + odd],
+                a[14 + odd],
+                b[odd],
+                b[2 + odd],
+                b[4 + odd],
+                b[6 + odd],
+                b[8 + odd],
+                b[10 + odd],
+                b[12 + odd],
+                b[14 + odd],
+            ])
+        };
+        (pick(0), pick(1))
+    }
+
+    /// Low nibbles of both arguments, or high nibbles of both.
+    #[inline(always)]
+    fn lows(high: u8x16, low: u8x16) -> u8x16 {
+        (low & splat(0x0f)) | (high << 4u32)
+    }
+
+    #[inline(always)]
+    fn highs(high: u8x16, low: u8x16) -> u8x16 {
+        (high & splat(0xf0)) | (low >> 4u32)
+    }
+
+    /// Bits 0b1dd for the letters in either case, where dd is the digit. Zero for all other bytes.
+    #[inline(always)]
+    fn classify(bytes: u8x16) -> u8x16 {
+        const TABLE: [u8; 32] = {
+            let mut table = [0; 32];
+            table[b'A' as usize - 64] = 0b100;
+            table[b'C' as usize - 64] = 0b101;
+            table[b'G' as usize - 64] = 0b110;
+            table[b'T' as usize - 64] = 0b111;
+            table
+        };
+        let table = [0, 1].map(|i| u8x16::from_array(TABLE.as_chunks().0[i]));
+        // Indices from 32 on, which include all bytes from 128, give zero.
+        table.shuffle_zeroing((bytes & splat(0xdf)) ^ splat(0x40))
+    }
+
+    /// Digits with the first base high and one flag per base. Without
+    /// `CHECK` all flags are set and other bytes give any digit.
+    #[inline(always)]
+    pub(in crate::dna) fn pack128<const CHECK: bool>(bytes: &[u8; 128]) -> ([u64; 4], [u64; 2]) {
+        let load = |i: usize| u8x16::from_array(bytes.as_chunks().0[i]);
+        let words = |x: u8x16| u128::from_be_bytes(x.to_array());
+        let split = |[a, b]: [u128; 2]| [(a >> 64) as u64, a as u64, (b >> 64) as u64, b as u64];
+        if !CHECK {
+            // Bits one and two of a letter tell the four apart.
+            let mixed = [0, 1, 2, 3].map(|i| lows(load(i), load(i + 4)));
+            let join =
+                |(even, odd): (u8x16, u8x16)| splat(0xcc).bitselect(even << 1u32, odd >> 1u32);
+            let (even, odd) = unzip(
+                join(unzip(mixed[0], mixed[1])),
+                join(unzip(mixed[2], mixed[3])),
+            );
+            let digits = |x: u8x16| words(x ^ ((x >> 1u32) & splat(0x55)));
+            let digits = [digits(highs(even, odd)), digits(lows(even, odd))];
+            return (split(digits), [u64::MAX; 2]);
+        }
+        let mixed = [0, 1, 2, 3].map(|i| classify(load(i + 4)) | (classify(load(i)) << 4u32));
+        let (a, b) = (unzip(mixed[0], mixed[1]), unzip(mixed[2], mixed[3]));
+        let join = |(even, odd): (u8x16, u8x16)| splat(0xcc).bitselect(even << 2u32, odd);
+        let (even, odd) = unzip(join(a), join(b));
+        let digits = [words(highs(even, odd)), words(lows(even, odd))];
+        // The flags of two, then four, then eight bases, first base low.
+        let join = |(even, odd): (u8x16, u8x16)| splat(0x44).bitselect(even, odd << 1u32);
+        let (even, odd) = unzip(join(a), join(b));
+        let fours = splat(0xcc).bitselect(odd, even >> 2u32);
+        let (even, odd) = unzip(fours, fours);
+        let flags = |x: u8x16| u64::from_le_bytes(x.to_array().as_chunks().0[0]);
+        (
+            split(digits),
+            [flags(highs(odd, even)), flags(lows(odd, even))],
+        )
+    }
 }
