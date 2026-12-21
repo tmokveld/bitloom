@@ -1,3 +1,11 @@
+/internal/
+/AGENTS.md
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
 /target/
 /tools/kmer-bench/target/
 .DS_Store
