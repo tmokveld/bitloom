@@ -1,4 +1,5 @@
 mod oracle;
+mod packed;
 mod scanner;
 
 use crate::kmer::{DnaKmer, DnaKmerScanner, DnaKmers, Error, Strand};

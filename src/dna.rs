@@ -20,6 +20,7 @@ use core::ops::Range;
 mod simd;
 #[cfg(test)]
 mod tests;
+mod words;
 
 #[cfg(feature = "simd")]
 pub(crate) const SIMD: bool = cfg!(any(

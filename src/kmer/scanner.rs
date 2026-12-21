@@ -6,8 +6,9 @@ mod simd;
 
 /// Reusable, allocation-free scanner for whole DNA records at a fixed k.
 ///
-/// Call [`scan`](Self::scan) for forward words or [`scan_canonical`](Self::scan_canonical)
-/// for strand-aware keys. Each call starts a new record. Positions are
+/// Call [`scan`](Self::scan) for forward words, [`scan_both`](Self::scan_both)
+/// for both orientations or [`scan_canonical`](Self::scan_canonical) for
+/// strand-aware keys. Each call starts a new record. Positions are
 /// zero-based byte offsets into that record. As with [`DnaKmers`], only
 /// ASCII A, C, G and T (either case) are valid. A break skips exactly the
 /// windows containing it. Short records produce no callbacks.
@@ -90,18 +91,27 @@ impl DnaKmerScanner {
     /// ```
     #[inline]
     pub fn scan_canonical(&mut self, record: &[u8], mut visit: impl FnMut(usize, DnaKmer, Strand)) {
+        self.scan_both(record, |pos, word, reverse| {
+            let (key, strand) = word.canonical_with(reverse.bits);
+            visit(pos, key, strand);
+        });
+    }
+
+    /// Visit `(start, forward, reverse_complement)` for the same windows as
+    /// [`scan`](Self::scan). Both orientations have the same start in the
+    /// input. A palindrome produces one call with equal words.
+    #[inline]
+    pub fn scan_both(&mut self, record: &[u8], mut visit: impl FnMut(usize, DnaKmer, DnaKmer)) {
         let k = self.k;
         #[cfg(feature = "simd")]
         if simd::use_blocks(record.len()) {
             self.scratch.scan::<true>(record, k, |pos, bits, reverse| {
-                let (key, strand) = DnaKmer { bits, k }.canonical_with(reverse);
-                visit(pos, key, strand);
+                visit(pos, DnaKmer { bits, k }, DnaKmer { bits: reverse, k });
             });
             return;
         }
         DnaKmers::with_k(record, k).for_each(|(pos, word)| {
-            let (key, strand) = word.canonical();
-            visit(pos, key, strand);
+            visit(pos, word, word.reverse_complement());
         });
     }
 }
