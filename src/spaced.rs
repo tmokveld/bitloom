@@ -30,8 +30,8 @@
 use core::fmt;
 
 mod mask;
-mod network;
 mod scan;
+mod slices;
 #[cfg(test)]
 mod tests;
 pub use mask::Mask;

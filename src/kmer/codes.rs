@@ -62,7 +62,7 @@ impl<F: Format> CodeScanner<F> {
     #[inline]
     pub fn scan<'a>(&self, record: impl Into<Record<'a>>, mut visit: impl FnMut(usize, u64)) {
         let pad = self.pad();
-        self.words::<false>(
+        self.words::<1>(
             record.into(),
             #[inline(always)]
             |pos, f, _| visit(pos, f >> pad),
@@ -77,7 +77,7 @@ impl<F: Format> CodeScanner<F> {
         mut visit: impl FnMut(usize, u64, u64),
     ) {
         let pad = self.pad();
-        self.words::<true>(
+        self.words::<2>(
             record.into(),
             #[inline(always)]
             |pos, f, r| visit(pos, f >> pad, r >> pad),
@@ -94,7 +94,7 @@ impl<F: Format> CodeScanner<F> {
         mut visit: impl FnMut(usize, u64, Strand),
     ) {
         let pad = self.pad();
-        self.words::<true>(
+        self.words::<2>(
             record.into(),
             #[inline(always)]
             |pos, f, r| {
@@ -119,7 +119,7 @@ impl<F: Format> CodeScanner<F> {
     #[inline]
     pub fn blocks<'a>(&self, record: impl Into<Record<'a>>, mut visit: impl FnMut(&Block)) {
         let pad = self.pad();
-        self.groups::<false>(
+        self.groups::<1>(
             record.into(),
             #[inline(always)]
             |start, live, f, _, first| {
@@ -138,7 +138,7 @@ impl<F: Format> CodeScanner<F> {
         mut visit: impl FnMut(&Block, &Block),
     ) {
         let pad = self.pad();
-        self.groups::<true>(
+        self.groups::<2>(
             record.into(),
             #[inline(always)]
             |start, live, f, r, first| {
@@ -158,7 +158,7 @@ impl<F: Format> CodeScanner<F> {
         mut visit: impl FnMut(&Block),
     ) {
         let pad = self.pad();
-        self.groups::<true>(
+        self.groups::<2>(
             record.into(),
             #[inline(always)]
             |start, live, f, r, first| {
@@ -176,27 +176,31 @@ impl<F: Format> CodeScanner<F> {
 
     // Each live start with its windows, not yet moved to the low bits.
     #[inline(always)]
-    fn words<const BOTH: bool>(&self, record: Record<'_>, mut visit: impl FnMut(usize, u64, u64)) {
-        tiles::<F, BOTH>(
+    fn words<const STRANDS: usize>(
+        &self,
+        record: Record<'_>,
+        mut visit: impl FnMut(usize, u64, u64),
+    ) {
+        tiles::<F, STRANDS>(
             record,
             self.k(),
             #[inline(always)]
             |pos, mut live, f, r| {
-                let reverse = |j| if BOTH { r.word(j) } else { 0 };
                 if live == u32::MAX {
-                    // Two short loops, so that the inner one has a constant
-                    // plane per step even if the outer one is not unrolled.
+                    // Two short loops, so that each step of the inner one
+                    // has its own plane even if the outer one is a loop.
                     for row in 0..STARTS / 4 {
-                        for r in 0..4 {
-                            let j = 4 * row + r;
-                            visit(pos + j, f.word(j), reverse(j));
+                        for phase in 0..4 {
+                            let start = pos + 4 * row + phase;
+                            visit(start, f.word(row, phase), r.word(row, phase));
                         }
                     }
                     return;
                 }
                 while live != 0 {
                     let j = live.trailing_zeros() as usize;
-                    visit(pos + j, f.word(j), reverse(j));
+                    let (row, phase) = (j / 4, j % 4);
+                    visit(pos + j, f.word(row, phase), r.word(row, phase));
                     live &= live - 1;
                 }
             },
@@ -205,12 +209,12 @@ impl<F: Format> CodeScanner<F> {
 
     // Eight starts with a hit, as the first of four pairs in their tiles.
     #[inline(always)]
-    fn groups<const BOTH: bool>(
+    fn groups<const STRANDS: usize>(
         &self,
         record: Record<'_>,
         mut visit: impl FnMut(usize, u8, Tile<'_>, Tile<'_>, usize),
     ) {
-        tiles::<F, BOTH>(
+        tiles::<F, STRANDS>(
             record,
             self.k(),
             #[inline(always)]

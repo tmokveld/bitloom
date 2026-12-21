@@ -14,7 +14,7 @@
 //! assert_eq!(read.decode(&mut [0; 5]).unwrap(), b"ACGNN");
 //! ```
 
-use crate::format::Format;
+use crate::format::{AcgtMsb, Format};
 use core::ops::Range;
 
 mod codes;
@@ -66,45 +66,69 @@ pub(crate) fn pack(bytes: &[u8; 32]) -> (u64, u32) {
     (payload, valid)
 }
 
-/// Pack 128 bases, first base high. Without `CHECK` every byte counts as
-/// valid and other bytes than the letters give any digit.
+/// Pack 128 bases to the bytes of `F`, with one flag per base. Without
+/// `CHECK` every byte counts as valid, and one that is no letter of DNA
+/// gives any digit.
 #[inline(always)]
-fn pack128<const CHECK: bool>(bytes: &[u8; 128]) -> ([u64; 4], [u64; 2]) {
+pub(crate) fn pack128<F: Format, const CHECK: bool>(bytes: &[u8; 128]) -> ([u8; 32], [u64; 2]) {
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
-    return simd::pack128::<CHECK>(bytes);
+    return simd::pack128::<F, CHECK>(bytes);
     #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
     {
         let blocks = [0, 1, 2, 3].map(|i| pack(&bytes.as_chunks().0[i]));
-        let join = |i: usize| match CHECK {
+        let mut digits = [0; 32];
+        for (out, block) in digits.as_chunks_mut().0.iter_mut().zip(blocks) {
+            *out = codes::to_bytes::<F>(block.0);
+        }
+        let flags = |i: usize| match CHECK {
             true => u64::from(blocks[i].1) | u64::from(blocks[i + 1].1) << 32,
             false => u64::MAX,
         };
-        (blocks.map(|block| block.0), [join(0), join(2)])
+        (digits, [flags(0), flags(2)])
     }
 }
 
-/// Pack a text into 32 bases per digit word and 64 per flag word. Digits
-/// and flags past its end are zero. Both slices cover the same bases.
+/// Pack 1 to 32 bases, first base high. Digits and flags past the end are
+/// zero. `last` holds the last 32 bases of a record that has as many.
 #[inline(always)]
-pub(crate) fn pack_blocks<const CHECK: bool>(text: &[u8], digits: &mut [u64], flags: &mut [u64]) {
-    debug_assert!(digits.len() == 2 * flags.len() && text.len() <= 64 * flags.len());
-    let (blocks, rest) = text.as_chunks::<128>();
-    let mut out = digits.chunks_mut(4).zip(flags.chunks_mut(2));
-    for (block, (digits, flags)) in blocks.iter().zip(&mut out) {
-        let (d, f) = pack128::<CHECK>(block);
-        digits.copy_from_slice(&d);
-        flags.copy_from_slice(&f);
+fn pack_tail(tail: &[u8], last: Option<&[u8; 32]>) -> (u64, u32) {
+    let n = tail.len();
+    debug_assert!((1..=32).contains(&n));
+    if let Some(last) = last {
+        // A full load overlaps bases that are already packed. Discard that
+        // prefix in opposite directions, zeroing both unused tails.
+        let (digits, flags) = pack(last);
+        return (digits << (2 * (32 - n)), flags >> (32 - n));
     }
-    let mut last = [0; 128];
-    last[..rest.len()].copy_from_slice(rest);
-    let mut rest = rest.len();
-    for (digits, flags) in out {
-        let (d, f) = pack128::<CHECK>(&last);
-        let live = [0, 64].map(|n| crate::window::low(rest.saturating_sub(n)));
-        digits.copy_from_slice(&d[..digits.len()]);
-        flags.copy_from_slice(&[f[0] & live[0], f[1] & live[1]][..flags.len()]);
-        (last, rest) = ([0; 128], 0);
+    let mut padded = [0; 32];
+    if let (Some(head), Some(tail)) = (tail.first_chunk::<16>(), tail.last_chunk::<16>()) {
+        // Two fixed-size copies cover a short record. Any overlap writes
+        // the same bytes twice and never reaches the padding.
+        padded[..16].copy_from_slice(head);
+        padded[n - 16..n].copy_from_slice(tail);
+    } else {
+        padded[..n].copy_from_slice(tail);
     }
+    pack(&padded)
+}
+
+/// Pack 1 to 64 bases, first base high.
+#[inline(always)]
+pub(crate) fn pack_short(text: &[u8]) -> (u128, u64) {
+    let Some((head, rest)) = text.split_first_chunk() else {
+        let (digits, flags) = pack_tail(text, None);
+        return (u128::from(digits) << 64, flags.into());
+    };
+    let (digits, flags) = pack(head);
+    let (more, live) = if rest.is_empty() {
+        (0, 0)
+    } else {
+        pack_tail(rest, text.last_chunk())
+    };
+    (
+        u128::from(digits) << 64 | u128::from(more),
+        u64::from(flags) | u64::from(live) << 32,
+    )
 }
 
 /// Owned DNA in sequence order. The payload uses `ceil(len/4)` bytes,
@@ -146,7 +170,7 @@ impl PackedDna {
         self.len = record.len();
         // Every byte is overwritten.
         self.payload.resize(self.len.div_ceil(4), 0);
-        codes::fill_trusted::<crate::format::AcgtMsb>(record, &mut self.payload);
+        codes::fill_trusted::<AcgtMsb>(record, &mut self.payload);
     }
 
     /// Adopt codes in any format, four bases per byte, as written by
@@ -176,11 +200,9 @@ impl PackedDna {
         self.len = record.len();
         self.payload.reserve_exact(self.len.div_ceil(4));
         let rest = self.blocks(record, |block| {
-            let (digits, flags) = pack128::<true>(block);
-            (
-                codes::bytes::<32, 4>(digits.map(u64::to_be_bytes)),
-                codes::bytes::<16, 2>(flags.map(u64::to_le_bytes)),
-            )
+            let (digits, [a, b]) = pack128::<AcgtMsb, true>(block);
+            let flags = u128::from(b) << 64 | u128::from(a);
+            (digits, flags.to_le_bytes())
         });
         let tail = self.blocks(rest, |word| {
             let (bits, valid) = pack(word);
@@ -190,23 +212,7 @@ impl PackedDna {
         if n == 0 {
             return;
         }
-        let (bits, valid) = if let Some(last) = record.last_chunk() {
-            // The last full load overlaps already packed bases. Discard
-            // that prefix in opposite directions, zeroing both unused tails.
-            let (bits, valid) = pack(last);
-            (bits << (2 * (32 - n)), valid >> (32 - n))
-        } else {
-            let mut last = [0; 32];
-            if n >= 16 {
-                // Two fixed-size copies cover a short record. Any overlap
-                // writes the same bytes twice and never reaches the padding.
-                last[..16].copy_from_slice(&tail[..16]);
-                last[n - 16..n].copy_from_slice(&tail[n - 16..]);
-            } else {
-                last[..n].copy_from_slice(tail);
-            }
-            pack(&last)
-        };
+        let (bits, valid) = pack_tail(tail, record.last_chunk());
         self.payload
             .extend_from_slice(&bits.to_be_bytes()[..n.div_ceil(4)]);
         if valid != (1 << n) - 1 || !self.validity.is_empty() {

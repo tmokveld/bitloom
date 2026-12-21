@@ -1,19 +1,23 @@
 //! Windows of up to 32 bases at consecutive starts, for contiguous and
 //! spaced words alike.
 //!
-//! A [`Chunk`] covers 512 starts. It holds four copies of the bases of each
-//! strand, shifted by zero to three places, so that the window at **any**
-//! start is one unaligned 64-bit load. Orientation, format and window
-//! length are settled while the chunk is filled, once per 32 bases. No
-//! window needs a reverse complement or a conversion of its own.
+//! A [`Chunk`] covers 512 starts. For each strand it holds four copies of
+//! the bases, shifted by zero to three places, so that the window at
+//! **any** start is one unaligned 64-bit load. Orientation, format and
+//! window length are settled while the chunk is filled, a whole vector at a
+//! time. No window needs a reverse complement or conversion of its own.
+//! Records with at most 32 starts skip the chunk, see [`Short`].
 
 use crate::dna::Record;
-use crate::format::{Format, lsb, recode, reverse_pairs};
+use crate::format::{Format, lsb};
 
 mod lanes;
+mod short;
 mod source;
 pub(crate) use lanes::Pair;
-pub(crate) use source::Bases;
+pub(crate) use short::Short;
+use source::Bases;
+pub(crate) use source::block;
 
 /// Starts per tile. A window of 32 bases at the last one needs 63.
 pub(crate) const STARTS: usize = 32;
@@ -25,108 +29,130 @@ pub(crate) const LANES: usize = 8;
 pub(crate) const TILES: usize = 16;
 
 /// Words of 32 bases per chunk. Windows of the last start reach into the
-/// first additional word, the second rounds up to whole vectors.
+/// first additional word. The second rounds up to whole vectors.
 const WORDS: usize = TILES + 2;
 
+/// The bases of a chunk, four per byte.
+const BYTES: usize = 8 * WORDS;
+
 /// One strand of a chunk. Read as a little-endian number, plane r is moved
-/// so that a window at start 4b + r begins or ends on a byte boundary.
+/// so that a window at start 4b + r ends on a byte boundary.
 #[derive(Clone, Copy, Debug)]
-struct Phases([[u8; 8 * WORDS]; 4]);
+struct Phases([[u8; BYTES]; 4]);
+
+/// The native digits of 64 bases, turned to `F` and one strand. The first
+/// base ends up in the top bits of the first lane, or with `LOW` in the
+/// bottom bits. Works on whole vectors.
+#[inline(always)]
+fn turn<F: Format, const LOW: bool, const COMPLEMENT: bool>(bytes: &[u8; 16]) -> Pair {
+    let words = bytes.as_chunks::<8>().0;
+    let digits = if LOW {
+        // Little-endian words already have the first byte lowest.
+        Pair::new([0, 1].map(|i| u64::from_le_bytes(words[i]))).swap_in_bytes()
+    } else {
+        Pair::new([0, 1].map(|i| u64::from_be_bytes(words[i])))
+    };
+    // Complement while the digits are native, where it is a NOT.
+    let digits = if COMPLEMENT { digits.not() } else { digits };
+    digits.recode::<F>()
+}
 
 impl Phases {
-    const ZERO: Self = Self([[0; 8 * WORDS]; 4]);
+    const ZERO: Self = Self([[0; BYTES]; 4]);
 
-    // Bits `first..` of the number in `words`, low word first.
+    /// Fill what the windows of the first `tiles` tiles need.
     #[inline(always)]
-    fn shift(&mut self, phase: usize, words: &[u64; WORDS + 4], first: usize) {
-        let (skip, bits) = (first / 64, first as u32 % 64);
-        let words: &[u64; WORDS + 1] = words[skip..].first_chunk().unwrap();
-        let out = self.0[phase].as_chunks_mut::<8>().0;
-        for (i, out) in out.iter_mut().enumerate() {
-            // Two shifts, because the second distance can be 64.
-            let word = (words[i] >> bits) | ((words[i + 1] << 1) << (63 - bits));
-            *out = word.to_le_bytes();
-        }
-    }
-
-    /// First base in the high bits. Later starts are at lower addresses.
-    #[inline(always)]
-    fn high(&mut self, digits: &[u64; WORDS]) {
+    fn fill<F: Format, const LOW: bool, const COMPLEMENT: bool>(
+        &mut self,
+        bytes: &[u8; BYTES],
+        span: usize,
+        tiles: usize,
+    ) {
+        // Room for one word before the bases and for reading past them.
         let mut words = [0; WORDS + 4];
-        for (out, word) in words[2..].iter_mut().zip(digits.iter().rev()) {
-            *out = *word;
+        let used = (tiles / 2 + 1).min(WORDS / 2);
+        let blocks = bytes.as_chunks::<16>().0;
+        for (i, block) in blocks[..used].iter().enumerate() {
+            let turned = turn::<F, LOW, COMPLEMENT>(block);
+            if LOW {
+                turned.write(&mut words, 1 + 2 * i);
+            } else {
+                turned.write(&mut words, 2 * i);
+            }
         }
-        for phase in 0..4 {
-            self.shift(phase, &words, 128 - 2 * phase);
-        }
-    }
-
-    /// First base in the low bits, `digits` having its pairs reversed. The
-    /// last base of a window of `span` bases ends its 64-bit load.
-    #[inline(always)]
-    fn low(&mut self, digits: &[u64; WORDS], span: usize) {
-        let mut words = [0; WORDS + 4];
-        words[1..=WORDS].copy_from_slice(digits);
-        for phase in 0..4 {
-            self.shift(phase, &words, 2 * (phase + span));
+        for (phase, plane) in self.0.iter_mut().enumerate() {
+            let plane = plane.as_chunks_mut::<16>().0;
+            if LOW {
+                // Bits `first..` of the number whose lowest word is first.
+                let first = 2 * (phase + span);
+                let words: &[u64; WORDS + 1] = words[first / 64..].first_chunk().unwrap();
+                let bits = first as u32 % 64;
+                for (i, out) in plane[..used].iter_mut().enumerate() {
+                    let (low, high) = (Pair::read(words, 2 * i), Pair::read(words, 2 * i + 1));
+                    *out = low.shr(bits).or(high.shl_wide(64 - bits)).bytes();
+                }
+            } else {
+                // Later words are lower, so they are stored in reverse.
+                let bits = 2 * phase as u32;
+                for (i, out) in plane.iter_mut().rev().take(used).enumerate() {
+                    let (high, low) = (Pair::read(&words, 2 * i), Pair::read(&words, 2 * i + 1));
+                    *out = high.shl(bits).or(low.shr_wide(64 - bits)).swap().bytes();
+                }
+            }
         }
     }
 }
 
-/// The planes and flags of 512 starts.
+/// The planes of `STRANDS` strands and the flags of 512 starts.
 #[derive(Clone, Debug)]
-pub(crate) struct Chunk {
-    forward: Phases,
-    reverse: Phases,
+pub(crate) struct Chunk<const STRANDS: usize> {
+    strands: [Phases; STRANDS],
     bases: Bases,
 }
 
-impl Chunk {
+impl<const STRANDS: usize> Chunk<STRANDS> {
     pub(crate) const EMPTY: Self = Self {
-        forward: Phases::ZERO,
-        reverse: Phases::ZERO,
+        strands: [Phases::ZERO; STRANDS],
         bases: Bases::EMPTY,
     };
 
-    /// Read the bases from `pos` on, which may lie past the end. Windows
-    /// have `span` bases. The reverse strand is filled only if asked for.
+    /// Read the bases from `pos` on, which may lie past the end, for the
+    /// windows of `span` bases in up to `tiles` tiles.
     #[inline(never)]
-    pub(crate) fn fill<F: Format, const BOTH: bool>(
+    pub(crate) fn fill<F: Format>(
         &mut self,
         record: Record<'_>,
         pos: usize,
         span: usize,
+        tiles: usize,
     ) {
-        self.bases.load(record, pos);
-        let digits = &self.bases.digits;
-        // Complement while the digits are native, where it is a NOT.
-        let ahead = digits.map(|x| recode::<F>(x));
+        let bytes = self.bases.load(record, pos, tiles);
+        let (forward, reverse) = self.strands.split_first_mut().expect("one strand");
         if lsb::<F>() {
-            self.forward.low(&ahead.map(reverse_pairs), span);
+            forward.fill::<F, true, false>(bytes, span, tiles);
         } else {
-            self.forward.high(&ahead);
+            forward.fill::<F, false, false>(bytes, span, tiles);
         }
-        if BOTH {
-            let back = digits.map(|x| recode::<F>(!x));
+        if let [reverse] = reverse {
             if lsb::<F>() {
-                self.reverse.high(&back);
+                reverse.fill::<F, false, true>(bytes, span, tiles);
             } else {
-                self.reverse.low(&back.map(reverse_pairs), span);
+                reverse.fill::<F, true, true>(bytes, span, tiles);
             }
         }
     }
 
-    /// Windows of the forward strand at the 32 starts of tile `t`.
+    /// Windows of one strand at the 32 starts of tile `t`. The one at start
+    /// j covers the same input bases on both strands. With one strand,
+    /// both are the forward one.
     #[inline(always)]
-    pub(crate) fn forward<F: Format>(&self, t: usize) -> Tile<'_> {
-        Tile::new(&self.forward, !lsb::<F>(), t)
-    }
-
-    /// Windows of the reverse complement. The one at start j covers the
-    /// same input bases as the forward window at start j.
-    #[inline(always)]
-    pub(crate) fn reverse<F: Format>(&self, t: usize) -> Tile<'_> {
-        Tile::new(&self.reverse, lsb::<F>(), t)
+    pub(crate) fn tile<F: Format>(&self, t: usize, reverse: bool) -> Tile<'_> {
+        let reverse = reverse && STRANDS == 2;
+        let low = lsb::<F>() != reverse;
+        let at = 8 * if low { t } else { TILES - t };
+        let planes = &self.strands[usize::from(reverse)].0;
+        let planes = [0, 1, 2, 3].map(|r| planes[r][at..].first_chunk().unwrap());
+        Tile { planes, low }
     }
 
     /// Validity of the 64 bases from the first start of tile `t`.
@@ -142,93 +168,83 @@ impl Chunk {
 #[derive(Clone, Copy)]
 pub(crate) struct Tile<'a> {
     planes: [&'a [u8; 16]; 4],
-    high: bool,
+    /// Whether later starts are at higher addresses.
+    low: bool,
 }
 
-impl<'a> Tile<'a> {
+impl Tile<'_> {
+    /// The window at start `4 * row + phase`, for `row < 8`.
     #[inline(always)]
-    fn new(phases: &'a Phases, high: bool, t: usize) -> Self {
-        let at = 8 * if high { TILES - t } else { t };
-        let planes = [0, 1, 2, 3].map(|r| phases.0[r][at..].first_chunk().unwrap());
-        Self { planes, high }
-    }
-
-    /// The window at start `j < 32`.
-    #[inline(always)]
-    pub(crate) fn word(&self, j: usize) -> u64 {
-        let byte = if self.high { 8 - j / 4 } else { j / 4 };
-        u64::from_le_bytes(*self.planes[j % 4][byte..].first_chunk().unwrap())
+    pub(crate) fn word(&self, row: usize, phase: usize) -> u64 {
+        let byte = if self.low { row } else { 8 - row };
+        u64::from_le_bytes(*self.planes[phase][byte..].first_chunk().unwrap())
     }
 
     /// The windows at starts `2i` and `2i + 1`, for `i < 16`.
     #[inline(always)]
     pub(crate) fn pair(&self, i: usize) -> Pair {
+        let (row, phase) = (i / 2, i % 2 * 2);
         #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
         {
             // One table lookup reads both from registers.
-            let byte = if self.high { 8 - i / 2 } else { i / 2 };
-            let planes = [self.planes[i % 2 * 2], self.planes[i % 2 * 2 + 1]];
-            Pair::columns(planes, byte)
+            let byte = if self.low { row } else { 8 - row };
+            Pair::columns([self.planes[phase], self.planes[phase + 1]], byte)
         }
         #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
-        Pair::new([self.word(2 * i), self.word(2 * i + 1)])
+        Pair::new([self.word(row, phase), self.word(row, phase + 1)])
     }
 }
 
-/// Visit the 32 starts of each tile with a hit, the live ones as a mask.
-/// Windows have `span <= 32` bases.
+/// Visit the 32 starts of each tile with a hit, the live ones as a mask,
+/// with their windows on both strands. Windows have `span <= 32` bases.
 ///
-/// A record without breaks has its own loop, in which the compiler can see
-/// that every visit but the last covers all 32 starts.
+/// There are two calls of `visit`, so that callers are compiled into the
+/// loops. Whole tiles of a record without breaks have their own, in which
+/// the compiler can see that every visit covers all 32 starts.
 #[inline(always)]
-pub(crate) fn tiles<F: Format, const BOTH: bool>(
+pub(crate) fn tiles<F: Format, const STRANDS: usize>(
     record: Record<'_>,
     span: usize,
     mut visit: impl FnMut(usize, u32, Tile<'_>, Tile<'_>),
 ) {
     let starts = (record.len() + 1).saturating_sub(span);
-    let mut chunk = Chunk::EMPTY;
-    let clean = if record.is_clean() {
-        starts / STARTS
-    } else {
-        0
-    };
-    for i in 0..clean {
-        let t = i % TILES;
-        if t == 0 {
-            chunk.fill::<F, BOTH>(record, STARTS * i, span);
+    let count = starts.div_ceil(STARTS);
+    let mut clean = 0;
+    let mut short = None;
+    let mut chunk = None;
+    if count == 1 {
+        short = Some(Short::new(record).planes::<F, STRANDS>(span));
+    } else if count > 1 {
+        chunk = Some(Chunk::<STRANDS>::EMPTY);
+        if record.is_clean() {
+            clean = starts / STARTS;
         }
-        visit(
-            STARTS * i,
-            u32::MAX,
-            chunk.forward::<F>(t),
-            chunk.reverse::<F>(t),
-        );
     }
-    let needed = low(STARTS - 1 + span);
-    for i in clean..starts.div_ceil(STARTS) {
-        let t = i % TILES;
-        if t == 0 {
-            chunk.fill::<F, BOTH>(record, STARTS * i, span);
+    let enter = |chunk: &mut Chunk<STRANDS>, i: usize| {
+        if i.is_multiple_of(TILES) {
+            chunk.fill::<F>(record, STARTS * i, span, (count - i).min(TILES));
         }
-        let flags = chunk.flags(t);
-        if flags & needed == needed {
-            visit(
-                STARTS * i,
-                u32::MAX,
-                chunk.forward::<F>(t),
-                chunk.reverse::<F>(t),
-            );
-            continue;
+    };
+    if let Some(chunk) = &mut chunk {
+        for i in 0..clean {
+            enter(chunk, i);
+            let tile = |reverse| chunk.tile::<F>(i % TILES, reverse);
+            visit(STARTS * i, u32::MAX, tile(false), tile(true));
         }
+    }
+    for i in clean..count {
+        let (flags, forward, reverse) = if let Some(short) = &short {
+            (short.flags, short.tile::<F>(false), short.tile::<F>(true))
+        } else if let Some(chunk) = &mut chunk {
+            enter(chunk, i);
+            let tile = |reverse| chunk.tile::<F>(i % TILES, reverse);
+            (chunk.flags(i % TILES), tile(false), tile(true))
+        } else {
+            return;
+        };
         let live = runs(flags, span);
         if live != 0 {
-            visit(
-                STARTS * i,
-                live,
-                chunk.forward::<F>(t),
-                chunk.reverse::<F>(t),
-            );
+            visit(STARTS * i, live, forward, reverse);
         }
     }
 }
