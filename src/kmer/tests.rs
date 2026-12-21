@@ -1,6 +1,7 @@
 mod oracle;
+mod scanner;
 
-use crate::kmer::{DnaKmer, DnaKmers, Error, Strand};
+use crate::kmer::{DnaKmer, DnaKmerScanner, DnaKmers, Error, Strand};
 use std::cmp::Ordering;
 
 fn check_word(bases: &[u8]) {
@@ -50,6 +51,7 @@ fn encoding_rejects_bad_width_before_inspecting_bases() {
         let error = Error::InvalidLength { k };
         assert_eq!(DnaKmer::from_bits(u64::MAX, k), Err(error));
         assert_eq!(DnaKmers::new(b"", k).unwrap_err(), error);
+        assert_eq!(DnaKmerScanner::new(k).unwrap_err(), error);
         if k <= 257 {
             assert_eq!(DnaKmer::encode(&vec![b'N'; k]), Err(error));
         }

@@ -12,6 +12,9 @@ name = "kmers"
 path = "bench.rs"
 harness = false
 
+[features]
+simd = ["bitloom/simd"]
+
 [dependencies]
 bitloom = { path = "../.." }
 

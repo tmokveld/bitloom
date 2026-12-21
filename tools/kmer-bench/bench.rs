@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use bitloom::kmer::{DnaKmer, DnaKmers, Strand};
+use bitloom::kmer::{DnaKmer, DnaKmerScanner, DnaKmers, Strand};
 use std::cmp::Ordering;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -8,14 +8,32 @@ use std::time::{Duration, Instant};
 const ROUNDS: usize = 9;
 const TARGET: Duration = Duration::from_millis(4);
 
-type Scan = fn(&[u8], usize) -> u64;
-const SCANS: [(&str, Scan); 5] = [
-    ("repack", repack),
-    ("rolling", rolling),
-    ("fold", fold),
-    ("canonical", canonical),
-    ("canonical-fold", canonical_fold),
+type Scan = fn(&[u8], &mut DnaKmerScanner) -> u64;
+const SCANS: [(&str, Scan); 7] = [
+    ("repack", |s, scan| repack(s, scan.k())),
+    ("rolling", |s, scan| rolling(s, scan.k())),
+    ("fold", |s, scan| fold(s, scan.k())),
+    ("batch", batch),
+    ("canonical", |s, scan| canonical(s, scan.k())),
+    ("canonical-fold", |s, scan| canonical_fold(s, scan.k())),
+    ("canonical-batch", canonical_batch),
 ];
+
+fn batch(record: &[u8], scanner: &mut DnaKmerScanner) -> u64 {
+    let mut sum = 0u64;
+    scanner.scan(record, |start, word| {
+        sum = sum.wrapping_add(word.bits() ^ start as u64);
+    });
+    sum
+}
+
+fn canonical_batch(record: &[u8], scanner: &mut DnaKmerScanner) -> u64 {
+    let mut sum = 0u64;
+    scanner.scan_canonical(record, |start, key, strand| {
+        sum = sum.wrapping_add(key.bits() ^ start as u64 ^ strand as u64);
+    });
+    sum
+}
 
 fn repack(record: &[u8], k: usize) -> u64 {
     let mut sum = 0u64;
@@ -63,7 +81,8 @@ fn canonical_fold(record: &[u8], k: usize) -> u64 {
 
 // Check complete streams before timing. Read the opposite strand from a
 // separately complemented record, not the packed reverse operation.
-fn validate(record: &[u8], k: usize) -> usize {
+fn validate(record: &[u8], scanner: &mut DnaKmerScanner) -> usize {
+    let k = scanner.k();
     let opposite: Vec<u8> = record
         .iter()
         .rev()
@@ -107,24 +126,37 @@ fn validate(record: &[u8], k: usize) -> usize {
     });
     assert_eq!(folded, count);
     assert_eq!(pull.next(), None);
+    let mut pull = DnaKmers::new(record, k).unwrap();
+    scanner.scan(record, |i, word| assert_eq!(pull.next(), Some((i, word))));
+    assert_eq!(pull.next(), None);
+    let mut keys = DnaKmers::new(record, k)
+        .unwrap()
+        .map(|(i, word)| (i, word.canonical()));
+    scanner.scan_canonical(record, |i, key, strand| {
+        assert_eq!(keys.next(), Some((i, (key, strand))));
+    });
+    assert_eq!(keys.next(), None);
     let forward = repack(record, k);
     assert_eq!(rolling(record, k), forward);
     assert_eq!(fold(record, k), forward);
     assert_eq!(canonical(record, k), sum);
     assert_eq!(canonical_fold(record, k), sum);
+    assert_eq!(batch(record, scanner), forward);
+    assert_eq!(canonical_batch(record, scanner), sum);
     count
 }
 
 fn measure(name: &str, data: &[u8], record_len: usize, k: usize) {
+    let mut scanner = DnaKmerScanner::new(black_box(k)).unwrap();
     let windows: usize = data
         .chunks(record_len)
-        .map(|record| validate(record, k))
+        .map(|record| validate(record, &mut scanner))
         .sum();
-    let time = |scan: Scan, passes: usize| {
+    let mut time = |scan: Scan, passes: usize| {
         let start = Instant::now();
         for _ in 0..passes {
             for record in black_box(data).chunks(record_len) {
-                black_box(scan(record, black_box(k)));
+                black_box(scan(record, &mut scanner));
             }
         }
         start.elapsed()

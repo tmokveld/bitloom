@@ -10,6 +10,7 @@ cargo +1.91.1 check --locked --manifest-path "$bench" --all-targets
 rustc -Vv
 mkdir -p target
 cargo bench --locked --manifest-path "$bench" --bench kmers > target/kmers.csv
+cargo bench --locked --manifest-path "$bench" --features simd --bench kmers > target/kmers-simd.csv
 ```
 
 Record the revision, CPU, compiler and `RUSTFLAGS` with the CSV. The bench profile uses thin LTO and one codegen unit. Compare runs using the same flags and hardware, preferably alternating binaries across several launches.
@@ -23,8 +24,12 @@ Record the revision, CPU, compiler and `RUSTFLAGS` with the CSV. The bench profi
 | `fold` | Consume the same positioned forward words via `Iterator::fold` instead of a `for` loop. |
 | `canonical` | Pull each word with a `for` loop and consume the smaller key and its orientation. |
 | `canonical-fold` | Perform the same canonical reduction via `Iterator::fold`. |
+| `batch` | Call `DnaKmerScanner::scan` for positions and forward words. |
+| `canonical-batch` | Call `scan_canonical` for positions, canonical keys and strand. |
 
-Each pass folds keys and record-relative starts into a wrapping checksum, also including strand for both canonical scans. Inputs, k and results pass through `black_box`. There is no output vector. Before timing, the harness checks the complete fold stream against `next()`, checks all positions and words against re-encoding, compares canonical choices with a separately complemented byte sequence and checks both pairs of reductions. The library tests supply the independent packing oracle.
+The batch rows reuse one scanner per k and workload, constructed outside the clock. Compare them to the corresponding fold rows in the same launch. Without `--features simd` the batch rows call the scalar fold, so they also give a control for callback overhead.
+
+Each pass folds keys and record-relative starts into a wrapping checksum, also including strand for canonical scans. Inputs, k and results pass through `black_box`. There is no output vector. Before timing, the harness checks the complete fold and batch streams against `next()`, checks all positions and words against re-encoding, compares canonical choices with a separately complemented byte sequence and checks all reductions. The library tests supply the independent packing oracle.
 
 For each operation the harness warms up by doubling the number of passes until a sample takes at least 4 ms. It then rotates operation order over nine rounds and reports rates from the median elapsed time. `Mbase/s` counts millions of **input bytes** per second, including invalid bytes and incomplete windows. `Mkey/s` counts millions of **emitted words** per second. Neither includes data generation, validation, parsing or I/O.
 

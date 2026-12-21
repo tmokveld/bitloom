@@ -9,3 +9,9 @@ readme = "README.md"
 include = ["/src/**", "/README.md", "/LICENSE"]
 keywords = ["kmer", "dna", "seeding", "bioinformatics"]
 categories = ["algorithms", "science::bioinformatics::sequence-analysis"]
+
+[features]
+simd = ["dep:wide"]
+
+[dependencies]
+wide = { version = "1.8.0", default-features = false, optional = true }

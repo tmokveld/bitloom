@@ -3,10 +3,13 @@
 //! Only ASCII A, C, G and T in either case are bases. [`DnaKmer::encode`]
 //! rejects any other byte. [`DnaKmers`] instead skips precisely the windows
 //! containing it. Scan records separately; no headers or separators are parsed.
+//! Use [`DnaKmerScanner`] to visit a whole record at once and reuse scratch.
 
-use core::cmp::Ordering;
 use core::fmt;
 use core::iter::FusedIterator;
+
+mod scanner;
+pub use scanner::DnaKmerScanner;
 
 const BASES: &[u8; 4] = b"ACGT";
 const INVALID: u8 = 4;
@@ -67,6 +70,15 @@ fn checked_k(k: usize) -> Result<u8, Error> {
 
 fn padding(k: u8) -> u32 {
     u64::BITS - 2 * u32::from(k)
+}
+
+#[inline]
+fn reverse_pairs(bits: u64) -> u64 {
+    // Bit reversal swaps the bits within each pair. Undo that swap;
+    // complementing both bits maps each digit d to 3-d.
+    const EVEN: u64 = 0x5555_5555_5555_5555;
+    let rev = !bits.reverse_bits();
+    ((rev & EVEN) << 1) | ((rev >> 1) & EVEN)
 }
 
 /// A packed DNA word. Equality and hashing include the length: `A` and `AA`
@@ -156,13 +168,8 @@ impl DnaKmer {
     #[must_use]
     #[inline]
     pub fn reverse_complement(self) -> Self {
-        // Bit reversal also swaps the bits within each pair. Undo that swap;
-        // complementing both bits maps each digit d to 3-d.
-        const EVEN: u64 = 0x5555_5555_5555_5555;
-        let rev = !self.bits.reverse_bits();
-        let pairs = ((rev & EVEN) << 1) | ((rev >> 1) & EVEN);
         Self {
-            bits: pairs >> padding(self.k),
+            bits: reverse_pairs(self.bits) >> padding(self.k),
             k: self.k,
         }
     }
@@ -180,13 +187,20 @@ impl DnaKmer {
     /// ```
     #[inline]
     pub fn canonical(self) -> (Self, Strand) {
-        let reverse = self.reverse_complement();
-        // Select the key independently of the three-way strand decision.
-        let bits = self.bits.min(reverse.bits);
-        let strand = match self.bits.cmp(&reverse.bits) {
-            Ordering::Equal => Strand::Palindrome,
-            Ordering::Less => Strand::Forward,
-            Ordering::Greater => Strand::Reverse,
+        self.canonical_with(self.reverse_complement().bits)
+    }
+
+    #[inline]
+    fn canonical_with(self, reverse: u64) -> (Self, Strand) {
+        // Select the key independently. Testing the tie directly avoids a
+        // per-word lookup from Ordering to Strand in the packed scan.
+        let bits = self.bits.min(reverse);
+        let strand = if self.bits == reverse {
+            Strand::Palindrome
+        } else if self.bits > reverse {
+            Strand::Reverse
+        } else {
+            Strand::Forward
         };
         (Self { bits, ..self }, strand)
     }
@@ -230,15 +244,18 @@ impl<'a> DnaKmers<'a> {
     /// # Ok::<(), bitloom::kmer::Error>(())
     /// ```
     pub fn new(sequence: &'a [u8], k: usize) -> Result<Self, Error> {
-        let k = checked_k(k)?;
-        Ok(Self {
+        Ok(Self::with_k(sequence, checked_k(k)?))
+    }
+
+    fn with_k(sequence: &'a [u8], k: u8) -> Self {
+        Self {
             sequence,
             next: 0,
             first_end: k as usize - 1,
             bits: 0,
             mask: u64::MAX >> padding(k),
             k,
-        })
+        }
     }
 }
 
