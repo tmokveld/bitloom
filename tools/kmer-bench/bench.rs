@@ -13,7 +13,7 @@ const TARGET: Duration = Duration::from_millis(4);
 
 #[derive(Clone, Copy)]
 enum Job {
-    Ascii(fn(&[u8], &mut DnaKmerScanner) -> u64),
+    Ascii(fn(&[u8], &DnaKmerScanner) -> u64),
     Packed(fn(PackedDnaView<'_>, usize) -> u64),
     Build,
 }
@@ -41,7 +41,7 @@ const SCANS: [(&str, Job); 13] = [
     ("packed-both", Packed(packed_both)),
 ];
 
-fn both_batch(record: &[u8], scanner: &mut DnaKmerScanner) -> u64 {
+fn both_batch(record: &[u8], scanner: &DnaKmerScanner) -> u64 {
     let mut sum = 0u64;
     scanner.scan_both(record, |i, f, r| {
         sum = sum.wrapping_add(i as u64 ^ f.bits() ^ r.bits())
@@ -73,7 +73,7 @@ fn packed_both(view: PackedDnaView<'_>, k: usize) -> u64 {
     sum
 }
 
-fn batch(record: &[u8], scanner: &mut DnaKmerScanner) -> u64 {
+fn batch(record: &[u8], scanner: &DnaKmerScanner) -> u64 {
     let mut sum = 0u64;
     scanner.scan(record, |start, word| {
         sum = sum.wrapping_add(word.bits() ^ start as u64);
@@ -81,7 +81,7 @@ fn batch(record: &[u8], scanner: &mut DnaKmerScanner) -> u64 {
     sum
 }
 
-fn canonical_batch(record: &[u8], scanner: &mut DnaKmerScanner) -> u64 {
+fn canonical_batch(record: &[u8], scanner: &DnaKmerScanner) -> u64 {
     let mut sum = 0u64;
     scanner.scan_canonical(record, |start, key, strand| {
         sum = sum.wrapping_add(key.bits() ^ start as u64 ^ strand as u64);
@@ -135,7 +135,7 @@ fn canonical_fold(record: &[u8], k: usize) -> u64 {
 
 // Check complete streams before timing. Read the opposite strand from a
 // separately complemented record, not the packed reverse operation.
-fn validate(record: &[u8], view: PackedDnaView<'_>, scanner: &mut DnaKmerScanner) -> usize {
+fn validate(record: &[u8], view: PackedDnaView<'_>, scanner: &DnaKmerScanner) -> usize {
     let k = scanner.k();
     let opposite: Vec<u8> = record
         .iter()
@@ -229,20 +229,20 @@ fn validate(record: &[u8], view: PackedDnaView<'_>, scanner: &mut DnaKmerScanner
 }
 
 fn measure(name: &str, data: &[u8], record_len: usize, k: usize) {
-    let mut scanner = DnaKmerScanner::new(black_box(k)).unwrap();
+    let scanner = DnaKmerScanner::new(black_box(k)).unwrap();
     let images: Vec<_> = data.chunks(record_len).map(PackedDna::encode).collect();
     let windows: usize = data
         .chunks(record_len)
         .zip(&images)
-        .map(|(record, dna)| validate(record, dna.view(), &mut scanner))
+        .map(|(record, dna)| validate(record, dna.view(), &scanner))
         .sum();
-    let mut time = |job: Job, passes: usize| {
+    let time = |job: Job, passes: usize| {
         let start = Instant::now();
         for _ in 0..passes {
             match job {
                 Ascii(scan) => {
                     for record in black_box(data).chunks(record_len) {
-                        black_box(scan(record, &mut scanner));
+                        black_box(scan(record, &scanner));
                     }
                 }
                 Packed(scan) => {

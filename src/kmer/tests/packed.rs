@@ -18,7 +18,7 @@ fn check(view: PackedDnaView<'_>, ascii: &[u8], k: usize) {
             (pos, f, r, key, strand)
         })
         .collect();
-    let mut scanner = DnaKmerScanner::new(k).unwrap();
+    let scanner = DnaKmerScanner::new(k).unwrap();
     for packed in [false, true] {
         let mut answers = expected.iter();
         let forward = |i, w: crate::kmer::DnaKmer| {

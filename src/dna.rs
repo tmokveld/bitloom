@@ -14,19 +14,25 @@
 //! assert_eq!(read.decode(&mut [0; 5]).unwrap(), b"ACGNN");
 //! ```
 
+use crate::format::Format;
 use core::ops::Range;
 
+mod codes;
 #[cfg(feature = "simd")]
 mod simd;
 #[cfg(test)]
 mod tests;
 mod words;
+pub use codes::{pack_codes, pack_codes_trusted};
 
-#[cfg(feature = "simd")]
-pub(crate) const SIMD: bool = cfg!(any(
-    all(target_arch = "aarch64", target_feature = "neon"),
-    target_feature = "sse2",
-    target_feature = "simd128"
+/// Whether this build packs with vector instructions.
+pub(crate) const VECTORS: bool = cfg!(all(
+    feature = "simd",
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_feature = "sse2",
+        target_feature = "simd128"
+    )
 ));
 
 // Classify once. The portable loop leaves the digit in bits 0..2 and
@@ -34,7 +40,7 @@ pub(crate) const SIMD: bool = cfg!(any(
 #[inline]
 pub(crate) fn pack(bytes: &[u8; 32]) -> (u64, u32) {
     #[cfg(feature = "simd")]
-    if SIMD {
+    if VECTORS {
         return simd::pack(bytes);
     }
     let mut tags = [0; 32];
@@ -77,6 +83,49 @@ impl PackedDna {
         dna
     }
 
+    /// Pack a record known to contain only A, C, G and T in either case,
+    /// skipping validation. Any other byte becomes an unspecified base
+    /// instead of a break. No validity plane is stored.
+    ///
+    /// ```
+    /// use bitloom::dna::PackedDna;
+    /// assert_eq!(PackedDna::encode_trusted(b"acGT"), PackedDna::encode(b"acGT"));
+    /// ```
+    pub fn encode_trusted(record: &[u8]) -> Self {
+        let mut dna = Self::default();
+        dna.repack_trusted(record);
+        dna
+    }
+
+    /// Replace the record as [`Self::encode_trusted`] does, reusing the
+    /// payload allocation.
+    pub fn repack_trusted(&mut self, record: &[u8]) {
+        self.payload.clear();
+        self.validity.clear();
+        self.len = record.len();
+        self.payload.resize(self.len.div_ceil(4), 0);
+        codes::fill_trusted::<crate::format::AcgtMsb>(record, &mut self.payload);
+    }
+
+    /// Adopt codes in any format, four bases per byte, as written by
+    /// [`pack_codes`]. Validity has one bit per base, low bit first. Pass
+    /// `None` if all bases are valid. Bits past the end are ignored.
+    ///
+    /// Returns `None` if a plane is shorter than the record needs.
+    ///
+    /// ```
+    /// use bitloom::{dna::PackedDna, format::AcgtLsb};
+    /// let dna = PackedDna::from_codes::<AcgtLsb>(&[0b11_10_01_00], Some(&[0b1011]), 4).unwrap();
+    /// assert_eq!(dna, PackedDna::encode(b"ACNT"));
+    /// ```
+    pub fn from_codes<F: Format>(
+        codes: &[u8],
+        validity: Option<&[u8]>,
+        len: usize,
+    ) -> Option<Self> {
+        codes::adopt::<F>(codes, validity, len)
+    }
+
     /// Replace the record, reusing both allocations. Capacity from previous
     /// records is retained even when the new record needs no validity plane.
     pub fn repack(&mut self, record: &[u8]) {
@@ -85,7 +134,7 @@ impl PackedDna {
         self.len = record.len();
         self.payload.reserve_exact(self.len.div_ceil(4));
         #[cfg(feature = "simd")]
-        let rest = if SIMD {
+        let rest = if VECTORS {
             self.blocks(record, simd::pack64)
         } else {
             record
@@ -196,6 +245,86 @@ impl PackedDna {
     }
 }
 
+/// One record for a whole-record scan. ASCII and packed input give the same
+/// positions and words. Plain byte slices and views convert implicitly.
+///
+/// ```
+/// use bitloom::{dna::{PackedDna, Record}, kmer::DnaKmerScanner};
+/// let text = b"ACGTTGCA";
+/// let dna = PackedDna::encode(text);
+/// let scanner = DnaKmerScanner::new(4)?;
+/// let count = |record: Record<'_>| {
+///     let mut n = 0;
+///     scanner.scan(record, |_, _| n += 1);
+///     n
+/// };
+/// assert_eq!(count(text.into()), 5);
+/// assert_eq!(count(Record::Trusted(text)), 5);
+/// assert_eq!(count(dna.view().into()), 5);
+/// # Ok::<(), bitloom::kmer::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub enum Record<'a> {
+    /// ASCII bases. Every byte other than A, C, G and T is a break.
+    Ascii(&'a [u8]),
+    /// ASCII bases known to be A, C, G or T in either case. Any other byte
+    /// gives an unspecified base instead of a break.
+    Trusted(&'a [u8]),
+    /// A packed record or part of one.
+    Packed(PackedDnaView<'a>),
+}
+
+impl Record<'_> {
+    /// Number of positions, including breaks.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Ascii(text) | Self::Trusted(text) => text.len(),
+            Self::Packed(view) => view.len(),
+        }
+    }
+
+    /// Whether the record contains no positions.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<'a> From<&'a [u8]> for Record<'a> {
+    fn from(text: &'a [u8]) -> Self {
+        Self::Ascii(text)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u8; N]> for Record<'a> {
+    fn from(text: &'a [u8; N]) -> Self {
+        Self::Ascii(text)
+    }
+}
+
+impl<'a> From<&'a Vec<u8>> for Record<'a> {
+    fn from(text: &'a Vec<u8>) -> Self {
+        Self::Ascii(text)
+    }
+}
+
+impl<'a> From<&'a str> for Record<'a> {
+    fn from(text: &'a str) -> Self {
+        Self::Ascii(text.as_bytes())
+    }
+}
+
+impl<'a> From<PackedDnaView<'a>> for Record<'a> {
+    fn from(view: PackedDnaView<'a>) -> Self {
+        Self::Packed(view)
+    }
+}
+
+impl<'a> From<&'a PackedDna> for Record<'a> {
+    fn from(dna: &'a PackedDna) -> Self {
+        Self::Packed(dna.view())
+    }
+}
+
 /// A borrowed interval of packed DNA. Copying or slicing a view is O(1).
 /// All positions are relative to this view, not its parent. A view can
 /// outlive an intermediate view, but never its backing storage.
@@ -247,6 +376,12 @@ impl<'a> PackedDnaView<'a> {
             dp,
             dv,
         })
+    }
+
+    // Payload, validity and the starting bit in each.
+    #[inline]
+    pub(crate) fn planes(self) -> (&'a [u8], &'a [u8], usize, usize) {
+        (self.payload, self.validity, self.dp.into(), self.dv.into())
     }
 
     /// Number of positions in this interval, including breaks.

@@ -7,12 +7,17 @@
 //! For a [`crate::dna::PackedDnaView`], use [`scan_packed`],
 //! [`scan_packed_both`] or [`scan_packed_canonical`] directly.
 
+use crate::format::{Format, convert, reverse_pairs};
+use core::cmp::Ordering;
 use core::fmt;
 use core::iter::FusedIterator;
 
+mod codes;
 mod packed;
 mod scanner;
-mod tile;
+pub use crate::block::Block;
+pub use codes::CodeScanner;
+pub(crate) use codes::gather;
 pub use packed::{scan_packed, scan_packed_both, scan_packed_canonical};
 pub use scanner::DnaKmerScanner;
 
@@ -54,7 +59,8 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-/// Orientation of a canonical word relative to the input.
+/// Orientation of a canonical word relative to the input. Comparisons use
+/// the codes of the scan, lexicographic in the native format.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Strand {
     /// The input is strictly smaller than its reverse complement.
@@ -77,13 +83,19 @@ fn padding(k: u8) -> u32 {
     u64::BITS - 2 * u32::from(k)
 }
 
-#[inline]
-fn reverse_pairs(bits: u64) -> u64 {
-    // Bit reversal swaps the bits within each pair. Undo that swap;
-    // complementing both bits maps each digit d to 3-d.
-    const EVEN: u64 = 0x5555_5555_5555_5555;
-    let rev = !bits.reverse_bits();
-    ((rev & EVEN) << 1) | ((rev >> 1) & EVEN)
+/// The smaller code and the strand it comes from.
+#[inline(always)]
+pub(crate) fn choose(forward: u64, reverse: u64) -> (u64, Strand) {
+    // Select the key independently. Testing the tie directly avoids a
+    // per-word lookup from Ordering to Strand in the packed scan.
+    let strand = if forward == reverse {
+        Strand::Palindrome
+    } else if forward > reverse {
+        Strand::Reverse
+    } else {
+        Strand::Forward
+    };
+    (forward.min(reverse), strand)
 }
 
 /// A packed DNA word. Equality and hashing include the length: `A` and `AA`
@@ -174,9 +186,70 @@ impl DnaKmer {
     #[inline]
     pub fn reverse_complement(self) -> Self {
         Self {
+            bits: reverse_pairs(!self.bits) >> padding(self.k),
+            k: self.k,
+        }
+    }
+
+    /// Complement each base in place (A ↔ T, C ↔ G).
+    #[must_use]
+    #[inline]
+    pub fn complement(self) -> Self {
+        Self {
+            bits: !self.bits & (u64::MAX >> padding(self.k)),
+            k: self.k,
+        }
+    }
+
+    /// Reverse the order of the bases without complementing them.
+    #[must_use]
+    #[inline]
+    pub fn reverse(self) -> Self {
+        Self {
             bits: reverse_pairs(self.bits) >> padding(self.k),
             k: self.k,
         }
+    }
+
+    /// Uppercase base at a zero-based index, or `None` past the end.
+    ///
+    /// ```
+    /// use bitloom::kmer::DnaKmer;
+    /// let word = DnaKmer::encode(b"acg")?;
+    /// assert_eq!((word.base(2), word.base(3)), (Some(b'G'), None));
+    /// # Ok::<(), bitloom::kmer::Error>(())
+    /// ```
+    #[inline]
+    pub fn base(self, index: usize) -> Option<u8> {
+        let shift = 2 * (self.k() - 1).checked_sub(index)?;
+        Some(BASES[(self.bits >> shift & 3) as usize])
+    }
+
+    /// The word as a code of another [`Format`], in the low `2*k` bits.
+    /// `code::<AcgtMsb>()` equals [`bits`](Self::bits).
+    #[inline]
+    pub fn code<F: Format>(self) -> u64 {
+        convert::<F>(self.bits, self.k)
+    }
+
+    /// Restore a word from its code in any [`Format`] and its length.
+    ///
+    /// # Errors
+    /// The same as [`from_bits`](Self::from_bits).
+    ///
+    /// ```
+    /// use bitloom::{format::ActgLsb, kmer::DnaKmer};
+    /// let word = DnaKmer::from_code::<ActgLsb>(0b11_10_01_00, 4)?;
+    /// assert_eq!(word.to_string(), "ACTG");
+    /// # Ok::<(), bitloom::kmer::Error>(())
+    /// ```
+    pub fn from_code<F: Format>(code: u64, k: usize) -> Result<Self, Error> {
+        let word = Self::from_bits(code, k)?;
+        // Recoding acts within pairs, so the conversion is its own inverse.
+        Ok(Self {
+            bits: convert::<F>(word.bits, word.k),
+            ..word
+        })
     }
 
     /// The lexicographically smaller of this word and its reverse complement,
@@ -192,22 +265,24 @@ impl DnaKmer {
     /// ```
     #[inline]
     pub fn canonical(self) -> (Self, Strand) {
-        self.canonical_with(self.reverse_complement().bits)
-    }
-
-    #[inline]
-    fn canonical_with(self, reverse: u64) -> (Self, Strand) {
-        // Select the key independently. Testing the tie directly avoids a
-        // per-word lookup from Ordering to Strand in the packed scan.
-        let bits = self.bits.min(reverse);
-        let strand = if self.bits == reverse {
-            Strand::Palindrome
-        } else if self.bits > reverse {
-            Strand::Reverse
-        } else {
-            Strand::Forward
-        };
+        let (bits, strand) = choose(self.bits, self.reverse_complement().bits);
         (Self { bits, ..self }, strand)
+    }
+}
+
+/// Lexicographic by spelling, with a prefix before its extensions.
+impl Ord for DnaKmer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let aligned = |word: &Self| word.bits << padding(word.k);
+        aligned(self)
+            .cmp(&aligned(other))
+            .then(self.k.cmp(&other.k))
+    }
+}
+
+impl PartialOrd for DnaKmer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -323,4 +398,4 @@ impl Iterator for DnaKmers<'_> {
 impl FusedIterator for DnaKmers<'_> {}
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

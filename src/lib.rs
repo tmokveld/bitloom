@@ -1,11 +1,36 @@
-//! Pack reusable DNA records with [`dna`] or scan ASCII directly with [`kmer`].
+//! Pack reusable DNA records with [`dna`], scan contiguous words with
+//! [`kmer`] and gapped words with [`spaced`].
 //!
 //! Use [`kmer::DnaKmer`] for a single word and [`kmer::DnaKmers`] for a
-//! resumable rolling scan. For repeated whole-record scans, reuse a
-//! [`kmer::DnaKmerScanner`]. The optional `simd` feature accelerates its
-//! block processing on supported targets. All three work without heap
-//! allocation. Positions always refer to the original input.
+//! resumable rolling scan. For whole records, use a
+//! [`kmer::DnaKmerScanner`], a [`kmer::CodeScanner`] for bare codes in any
+//! [`format`](mod@format) or a [`spaced::SpacedScanner`] for one or more
+//! masks. All of them read ASCII and packed records alike. The optional
+//! `simd` feature speeds them up on supported targets. Positions always
+//! refer to the original input.
 #![forbid(unsafe_code)]
 
+mod block;
 pub mod dna;
+pub mod format;
+pub mod hash;
 pub mod kmer;
+pub mod spaced;
+mod window;
+
+/// The instructions this build packs and extracts with, such as `neon`,
+/// `ssse3`, `sse2` or `simd128`, and `portable` without the `simd` feature
+/// or on other targets. The choice is made at compile time.
+pub const fn backend() -> &'static str {
+    if !dna::VECTORS {
+        "portable"
+    } else if cfg!(target_arch = "aarch64") {
+        "neon"
+    } else if cfg!(target_feature = "simd128") {
+        "simd128"
+    } else if cfg!(target_feature = "ssse3") {
+        "ssse3"
+    } else {
+        "sse2"
+    }
+}

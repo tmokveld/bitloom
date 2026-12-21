@@ -1,4 +1,5 @@
-mod oracle;
+mod codes;
+pub(crate) mod oracle;
 mod packed;
 mod scanner;
 

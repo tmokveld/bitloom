@@ -1,26 +1,24 @@
-use super::{DnaKmer, DnaKmers, Error, Strand, checked_k};
-use core::fmt;
+use super::{CodeScanner, DnaKmer, Error, Strand};
+use crate::dna::Record;
 
-#[cfg(feature = "simd")]
-mod simd;
-
-/// Reusable, allocation-free scanner for whole DNA records at a fixed k.
+/// Whole-record k-mer scans at a fixed k, over ASCII or packed DNA.
 ///
 /// Call [`scan`](Self::scan) for forward words, [`scan_both`](Self::scan_both)
 /// for both orientations or [`scan_canonical`](Self::scan_canonical) for
-/// strand-aware keys. Each call starts a new record. Positions are
-/// zero-based byte offsets into that record. As with [`DnaKmers`], only
-/// ASCII A, C, G and T (either case) are valid. A break skips exactly the
+/// strand-aware keys. Each call is a new record. Positions are zero-based
+/// offsets into that record. As with [`DnaKmers`](super::DnaKmers), only
+/// A, C, G and T in either case are valid. A break skips exactly the
 /// windows containing it. Short records produce no callbacks.
 ///
-/// The optional `simd` feature enables block processing on supported builds
-/// and adds about 2.5 KiB of inline scratch. Reuse one scanner per worker.
-/// The default build and short inputs use the scalar fold. Use [`DnaKmers`]
-/// instead for a small, resumable iterator.
+/// The scanner holds only k, allocates nothing and can be shared between
+/// threads. The optional `simd` feature speeds up packing and extraction on
+/// supported builds. Use [`DnaKmers`](super::DnaKmers) for a resumable
+/// iterator and [`CodeScanner`] for bare `u64` codes, other formats or
+/// blocks of words.
 ///
 /// ```
 /// use bitloom::kmer::DnaKmerScanner;
-/// let mut scanner = DnaKmerScanner::new(3)?;
+/// let scanner = DnaKmerScanner::new(3)?;
 /// let mut hits = Vec::new();
 /// for record in [b"AACN".as_slice(), b"ttta"] {
 ///     scanner.scan(record, |pos, word| hits.push((pos, word.bits())));
@@ -28,18 +26,9 @@ mod simd;
 /// assert_eq!(hits, [(0, 1), (0, 63), (1, 60)]);
 /// # Ok::<(), bitloom::kmer::Error>(())
 /// ```
+#[derive(Clone, Copy, Debug)]
 pub struct DnaKmerScanner {
-    k: u8,
-    #[cfg(feature = "simd")]
-    scratch: simd::Scratch,
-}
-
-impl fmt::Debug for DnaKmerScanner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DnaKmerScanner")
-            .field("k", &self.k)
-            .finish_non_exhaustive()
-    }
+    codes: CodeScanner,
 }
 
 impl DnaKmerScanner {
@@ -49,30 +38,28 @@ impl DnaKmerScanner {
     /// Returns [`Error::InvalidLength`] if `k` is outside `1..=32`.
     pub fn new(k: usize) -> Result<Self, Error> {
         Ok(Self {
-            k: checked_k(k)?,
-            #[cfg(feature = "simd")]
-            scratch: simd::Scratch::EMPTY,
+            codes: CodeScanner::new(k)?,
         })
     }
 
     /// Length of every word passed to the callback.
     pub fn k(&self) -> usize {
-        self.k as usize
+        self.codes.k()
+    }
+
+    fn word(&self, bits: u64) -> DnaKmer {
+        DnaKmer {
+            bits,
+            k: self.k() as u8,
+        }
     }
 
     /// Visit every valid `(start, word)` in increasing order, including
     /// overlapping and repeated words. Does not compute reverse complements.
     #[inline]
-    pub fn scan(&mut self, record: &[u8], mut visit: impl FnMut(usize, DnaKmer)) {
-        let k = self.k;
-        #[cfg(feature = "simd")]
-        if simd::use_blocks(record.len()) {
-            self.scratch.scan::<false>(record, k, |pos, bits, _| {
-                visit(pos, DnaKmer { bits, k });
-            });
-            return;
-        }
-        DnaKmers::with_k(record, k).for_each(|(pos, word)| visit(pos, word));
+    pub fn scan<'a>(&self, record: impl Into<Record<'a>>, mut visit: impl FnMut(usize, DnaKmer)) {
+        self.codes
+            .scan(record, |pos, bits| visit(pos, self.word(bits)));
     }
 
     /// Visit `(start, key, strand)` in the same order as [`scan`](Self::scan).
@@ -80,7 +67,7 @@ impl DnaKmerScanner {
     ///
     /// ```
     /// use bitloom::kmer::{DnaKmerScanner, Strand};
-    /// let mut scanner = DnaKmerScanner::new(2)?;
+    /// let scanner = DnaKmerScanner::new(2)?;
     /// let mut hits = Vec::new();
     /// scanner.scan_canonical(b"acNgtAT", |i, key, strand| {
     ///     hits.push((i, key.bits(), strand));
@@ -90,10 +77,13 @@ impl DnaKmerScanner {
     /// # Ok::<(), bitloom::kmer::Error>(())
     /// ```
     #[inline]
-    pub fn scan_canonical(&mut self, record: &[u8], mut visit: impl FnMut(usize, DnaKmer, Strand)) {
-        self.scan_both(record, |pos, word, reverse| {
-            let (key, strand) = word.canonical_with(reverse.bits);
-            visit(pos, key, strand);
+    pub fn scan_canonical<'a>(
+        &self,
+        record: impl Into<Record<'a>>,
+        mut visit: impl FnMut(usize, DnaKmer, Strand),
+    ) {
+        self.codes.scan_canonical(record, |pos, bits, strand| {
+            visit(pos, self.word(bits), strand);
         });
     }
 
@@ -101,17 +91,13 @@ impl DnaKmerScanner {
     /// [`scan`](Self::scan). Both orientations have the same start in the
     /// input. A palindrome produces one call with equal words.
     #[inline]
-    pub fn scan_both(&mut self, record: &[u8], mut visit: impl FnMut(usize, DnaKmer, DnaKmer)) {
-        let k = self.k;
-        #[cfg(feature = "simd")]
-        if simd::use_blocks(record.len()) {
-            self.scratch.scan::<true>(record, k, |pos, bits, reverse| {
-                visit(pos, DnaKmer { bits, k }, DnaKmer { bits: reverse, k });
-            });
-            return;
-        }
-        DnaKmers::with_k(record, k).for_each(|(pos, word)| {
-            visit(pos, word, word.reverse_complement());
+    pub fn scan_both<'a>(
+        &self,
+        record: impl Into<Record<'a>>,
+        mut visit: impl FnMut(usize, DnaKmer, DnaKmer),
+    ) {
+        self.codes.scan_both(record, |pos, forward, reverse| {
+            visit(pos, self.word(forward), self.word(reverse));
         });
     }
 }

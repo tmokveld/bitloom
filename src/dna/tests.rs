@@ -146,3 +146,98 @@ fn external_bounds_split_pairs_and_hidden_digits() {
         b"GTTT",
     );
 }
+
+fn formats<F: crate::format::Format>(text: &[u8]) {
+    use super::{pack_codes, pack_codes_trusted};
+    use crate::kmer::tests::oracle::code;
+    let n = text.len();
+    let (mut codes, mut valid) = (vec![0xa5; n.div_ceil(4)], vec![0x5a; n.div_ceil(8)]);
+    let clean = pack_codes::<F>(text, &mut codes, &mut valid);
+    assert_eq!(clean, text.iter().all(|b| code::<F>(&[*b]).is_some()));
+    for (i, four) in text.chunks(4).enumerate() {
+        // A break has code zero, as have the pairs after the end.
+        let bases = [0, 1, 2, 3].map(|j| match four.get(j) {
+            Some(b) if code::<F>(&[*b]).is_some() => *b,
+            _ => b'A',
+        });
+        assert_eq!(u64::from(codes[i]), code::<F>(&bases).unwrap());
+    }
+    for i in 0..8 * valid.len() {
+        let live = text.get(i).is_some_and(|b| code::<F>(&[*b]).is_some());
+        assert_eq!(valid[i / 8] >> (i % 8) & 1 != 0, live);
+    }
+    let dna = PackedDna::encode(text);
+    assert_eq!(
+        PackedDna::from_codes::<F>(&codes, Some(&valid), n),
+        Some(dna.clone())
+    );
+    // Neither the unused bits nor the digits of breaks may leak through.
+    let mut noisy = (codes.clone(), valid.clone());
+    for i in 0..4 * codes.len() {
+        if i >= n || valid[i / 8] >> (i % 8) & 1 == 0 {
+            let place = if crate::format::lsb::<F>() {
+                i % 4
+            } else {
+                3 - i % 4
+            };
+            noisy.0[i / 4] |= 3 << (2 * place);
+        }
+    }
+    if !n.is_multiple_of(8) {
+        noisy.1[n / 8] |= 0xff << (n % 8);
+    }
+    assert_eq!(
+        PackedDna::from_codes::<F>(&noisy.0, Some(&noisy.1), n),
+        Some(dna.clone())
+    );
+    if clean {
+        let mut trusted = vec![0xa5; n.div_ceil(4)];
+        pack_codes_trusted::<F>(text, &mut trusted);
+        assert_eq!(trusted, codes);
+        assert_eq!(
+            PackedDna::from_codes::<F>(&codes, None, n),
+            Some(dna.clone())
+        );
+        assert_eq!(PackedDna::encode_trusted(text), dna);
+    }
+    if n > 0 {
+        let short = &codes[..codes.len() - 1];
+        assert_eq!(PackedDna::from_codes::<F>(short, None, n), None);
+        let short = &valid[..valid.len() - 1];
+        assert_eq!(PackedDna::from_codes::<F>(&codes, Some(short), n), None);
+    }
+}
+
+#[test]
+fn codes_in_every_format() {
+    use crate::format::{AcgtLsb, AcgtMsb, ActgLsb, ActgMsb};
+    use crate::kmer::tests::oracle::{random, record};
+    let mut draw = random(0x428a_2f98);
+    for len in (0..=140).chain([255, 256, 257, 1000]) {
+        for breaks in [0, 6, 120] {
+            let text = record(&mut draw, len, breaks);
+            formats::<AcgtMsb>(&text);
+            formats::<AcgtLsb>(&text);
+            formats::<ActgMsb>(&text);
+            formats::<ActgLsb>(&text);
+        }
+    }
+}
+
+#[test]
+fn repacking_mixes_trusted_and_checked_records() {
+    let mut dna = PackedDna::encode(b"ACNNGTACG");
+    dna.repack_trusted(b"ttgca");
+    assert_eq!(dna, PackedDna::encode(b"TTGCA"));
+    assert_eq!(dna.validity(), None);
+    dna.repack(b"N");
+    assert_eq!(dna, PackedDna::encode(b"N"));
+    dna.repack_trusted(b"");
+    assert_eq!(dna, PackedDna::default());
+}
+
+#[test]
+#[should_panic(expected = "codes has 1 bytes instead of 2")]
+fn code_buffers_must_fit() {
+    super::pack_codes_trusted::<crate::format::AcgtMsb>(b"ACGTA", &mut [0]);
+}

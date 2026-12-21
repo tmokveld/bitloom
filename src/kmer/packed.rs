@@ -1,11 +1,10 @@
-use super::tile::{Tile, Word};
-use super::{DnaKmer, Error, Strand, checked_k, reverse_pairs};
+use super::{DnaKmer, DnaKmerScanner, Error, Strand};
 use crate::dna::PackedDnaView;
 
 /// Visit every valid overlapping `(start, word)` in a packed view, in
 /// increasing order. Starts are zero-based **within the view**. No decoding,
-/// allocation, scratch buffer or reverse-complement work is needed.
-/// A view shorter than `k` produces no calls.
+/// allocation or reverse-complement work is needed. A view shorter than `k`
+/// produces no calls. This is [`DnaKmerScanner::scan`] for a single record.
 ///
 /// # Errors
 /// Returns [`Error::InvalidLength`] before scanning if `k` is outside `1..=32`.
@@ -22,10 +21,9 @@ use crate::dna::PackedDnaView;
 pub fn scan_packed(
     view: PackedDnaView<'_>,
     k: usize,
-    mut visit: impl FnMut(usize, DnaKmer),
+    visit: impl FnMut(usize, DnaKmer),
 ) -> Result<(), Error> {
-    let k = checked_k(k)?;
-    scan::<false>(view, k, |i, bits, _| visit(i, DnaKmer { bits, k }));
+    DnaKmerScanner::new(k)?.scan(view, visit);
     Ok(())
 }
 
@@ -39,12 +37,9 @@ pub fn scan_packed(
 pub fn scan_packed_both(
     view: PackedDnaView<'_>,
     k: usize,
-    mut visit: impl FnMut(usize, DnaKmer, DnaKmer),
+    visit: impl FnMut(usize, DnaKmer, DnaKmer),
 ) -> Result<(), Error> {
-    let k = checked_k(k)?;
-    scan::<true>(view, k, |i, bits, reverse| {
-        visit(i, DnaKmer { bits, k }, DnaKmer { bits: reverse, k });
-    });
+    DnaKmerScanner::new(k)?.scan_both(view, visit);
     Ok(())
 }
 
@@ -57,29 +52,8 @@ pub fn scan_packed_both(
 pub fn scan_packed_canonical(
     view: PackedDnaView<'_>,
     k: usize,
-    mut visit: impl FnMut(usize, DnaKmer, Strand),
+    visit: impl FnMut(usize, DnaKmer, Strand),
 ) -> Result<(), Error> {
-    scan_packed_both(view, k, |i, word, reverse| {
-        let (key, strand) = word.canonical_with(reverse.bits);
-        visit(i, key, strand);
-    })
-}
-
-#[inline(always)]
-fn scan<const BOTH: bool>(view: PackedDnaView<'_>, k: u8, mut visit: impl FnMut(usize, u64, u64)) {
-    let Some(last) = view.len().checked_sub(usize::from(k)) else {
-        return;
-    };
-    let tile = Tile::new(k);
-    let mut words = view.words().map(|(forward, valid)| Word {
-        forward,
-        reverse: if BOTH { reverse_pairs(forward) } else { 0 },
-        valid,
-    });
-    let mut left = words.next().unwrap();
-    for pos in (0..=last).step_by(32) {
-        let right = words.next().unwrap_or_default();
-        tile.visit::<BOTH>(pos, left, right, &mut visit);
-        left = right;
-    }
+    DnaKmerScanner::new(k)?.scan_canonical(view, visit);
+    Ok(())
 }
