@@ -22,13 +22,18 @@ fn word<F: Format>(tile: &[u8], r: usize, reverse: bool) -> u64 {
     }
 }
 
-/// The 32 bases from base `q` of a big-endian word, for `q < 4`. `next` is
-/// the word one byte later, or its last byte alone. Where the two overlap they
-/// agree, so an OR joins them. Taking only the missing bases from a whole
-/// word would need a slower instruction.
+/// The 32 bases of the forward strand from base `q` of a word, for `q < 4`.
+/// `next` is the word one byte later. Where the two overlap they agree, so an
+/// OR joins them. Taking only the missing bases from a whole word would need a
+/// slower instruction. If the first base is in the high digits, the last byte
+/// of `next` alone is enough.
 #[inline(always)]
-fn join(word: u64, next: u64, q: usize) -> u64 {
-    word << (2 * q) | next >> (8 - 2 * q)
+fn join<F: Format>(word: u64, next: u64, q: usize) -> u64 {
+    if ascending::<F>(false) {
+        word >> (2 * q) | next << (8 - 2 * q)
+    } else {
+        word << (2 * q) | next >> (8 - 2 * q)
+    }
 }
 
 /// Starts of a row whose windows of k bases share a load.
@@ -85,7 +90,9 @@ macro_rules! for_k {
 /// A code at the top of a word needs a shift alone, and one of 4, 8 or 16
 /// bases can be a whole register. Compilers fold either into the addition of
 /// a sum, which keeps them from adding codes in any other order. A mask that
-/// they do not know prevents that, for one more instruction.
+/// they do not know prevents that, for one more instruction. Additions on
+/// x86-64 have no shift, and a mask that differs from the others would keep
+/// four codes out of one vector.
 #[derive(Clone, Copy)]
 struct Masks {
     /// For codes at the top of a word in even and odd rows.
@@ -96,10 +103,10 @@ struct Masks {
 impl Masks {
     /// With the given ones hidden from the compiler.
     #[inline(always)]
-    fn new(k: usize, top: [bool; 2], rest: bool) -> Self {
+    fn new<const STRANDS: usize>(k: usize, top: [bool; 2], rest: bool) -> Self {
         let mask = u64::MAX >> (64 - 2 * k);
         let hide = |hide| {
-            if hide && k < 32 {
+            if hide && k < 32 && !(STRANDS == 1 && cfg!(target_arch = "x86_64")) {
                 core::hint::black_box(mask)
             } else {
                 mask
@@ -112,15 +119,17 @@ impl Masks {
     }
 }
 
-/// Visit all starts of the tiles of a [`payload`].
+/// Visit all starts of consecutive tiles, of which `pos` is the first start.
+/// `blocks` has the bases of the forward strand and eight bytes after them.
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn direct<F: Format, const STRANDS: usize>(
     blocks: &[[u8; 8]],
+    pos: usize,
     k: usize,
     split: bool,
     visit: &mut impl FnMut(usize, [u64; STRANDS]),
 ) {
-    let masks = Masks::new(k, [split && k > 28; 2], false);
+    let masks = Masks::new::<STRANDS>(k, [split && k > 28; 2], false);
     // A counted loop without a test that could end it early, so that
     // compilers can combine tiles.
     for (t, tile) in blocks.windows(2).enumerate() {
@@ -130,9 +139,10 @@ fn direct<F: Format, const STRANDS: usize>(
             let next = word::<F>(tile, r + 1, false);
             let mut words = [here; 4];
             for (p, word) in words.iter_mut().enumerate().skip(group(k)) {
-                *word = join(here, next, p - p % group(k));
+                *word = join::<F>(here, next, p - p % group(k));
             }
-            four::<F, STRANDS>([words; STRANDS], STARTS * t, r, k, masks, visit);
+            let words = [words; STRANDS];
+            four::<F, STRANDS>(words, pos + STARTS * t, r, k, masks, visit);
             here = next;
         }
     }
@@ -264,7 +274,7 @@ pub(crate) fn unbuffered<F: Format, const STRANDS: usize>(
     let tiles = (starts / STARTS).min(blocks.len().saturating_sub(1));
     if tiles > 0 {
         let blocks = &blocks[..=tiles];
-        for_k!(k as K => direct::<F, STRANDS>(blocks, K, split, &mut visit));
+        for_k!(k as K => direct::<F, STRANDS>(blocks, 0, K, split, &mut visit));
     }
     for r in 8 * tiles..starts.div_ceil(4) {
         let here = eight(bytes, r);
@@ -274,7 +284,7 @@ pub(crate) fn unbuffered<F: Format, const STRANDS: usize>(
         // from which of them end early.
         let mut codes = [0; 4];
         for (p, code) in codes.iter_mut().enumerate() {
-            *code = join(here, next, p) >> (64 - 2 * k as u32);
+            *code = join::<F>(here, next, p) >> (64 - 2 * k as u32);
         }
         for (p, code) in codes.into_iter().enumerate() {
             if 4 * r + p < starts {
@@ -371,11 +381,39 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
     let mut shared = None;
     // See `tiles` for the copy.
     let own = record;
-    let masks = Masks::new(
+    let masks = Masks::new::<STRANDS>(
         k,
         [split, split && k > 29],
         split && matches!(k, 4 | 8 | 16),
     );
+    if STRANDS == 1 && cfg!(target_arch = "x86_64") {
+        // Compilers turn the four codes of a row into one vector operation
+        // in the loop for packed bases, but not in `full`.
+        for first in (0..tiles).step_by(TILES) {
+            let count = TILES.min(tiles - first);
+            shared = chunk.fill::<F>(&own, STARTS * first, k, count);
+            if own.is_clean() || chunk.live[..count].iter().all(|live| *live == u32::MAX) {
+                let bytes = if native::<F>(false) {
+                    shared.unwrap_or(&chunk.bases.bytes)
+                } else {
+                    &chunk.strands[0][0]
+                };
+                let blocks = &bytes.as_chunks().0[..=count];
+                direct::<F, STRANDS>(blocks, STARTS * first, k, split, visit);
+                continue;
+            }
+            for i in first..first + count {
+                let live = chunk.live[i % TILES];
+                let tile = chunk.tile_bytes::<F>(shared, i);
+                if live == u32::MAX {
+                    full::<F, PLANES, STRANDS>(tile, STARTS * i, k, masks, visit);
+                } else if live != 0 {
+                    part::<F, PLANES, STRANDS>(tile, live, STARTS * i, k, masks, visit);
+                }
+            }
+        }
+        return;
+    }
     if record.is_clean() {
         // One loop over all tiles, in which compilers can tell how far a
         // write index of the callback moves.
