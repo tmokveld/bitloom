@@ -119,7 +119,93 @@ fn low_first<F: Format>(reverse: bool) -> bool {
     lsb::<F>() != reverse
 }
 
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
+mod avx2 {
+    //! The same as below for 32 starts at a time.
+
+    use super::{Planes, STARTS, Slice};
+    use core::hint::black_box;
+    use wide::{bytemuck::cast, u8x32, u32x8};
+
+    #[inline(always)]
+    pub(super) fn gather<const N: usize>(slice: &Slice, grams: &[u8], out: &mut [u8; STARTS]) {
+        let loads: [&[[u8; 32]; STARTS / 32]; N] = core::array::from_fn(|i| {
+            let load = &grams[slice.terms[i].at..][..STARTS];
+            load.as_chunks().0.try_into().unwrap()
+        });
+        let keep: [u8x32; N] = core::array::from_fn(|i| u8x32::splat(slice.terms[i].keep));
+        for (j, out) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let load = |i: usize| u8x32::from_array(loads[i][j]) & keep[i];
+            *out = (1..N).fold(load(0), |all, i| all | load(i)).to_array();
+        }
+    }
+
+    // Interleave the low or the high elements of both halves of two vectors,
+    // for each of the given positions. Compilers make one instruction of it.
+    macro_rules! zip {
+        ($name:ident, $t:ty, $half:literal, $($i:literal)*) => {
+            #[inline(always)]
+            fn $name(a: u8x32, b: u8x32, high: bool) -> u8x32 {
+                let (a, b): ([$t; 2 * $half], [$t; 2 * $half]) = (cast(a), cast(b));
+                let low = if high { $half / 2 } else { 0 };
+                let up = low + $half;
+                let out: [$t; 2 * $half] =
+                    [$(a[low + $i], b[low + $i],)* $(a[up + $i], b[up + $i],)*];
+                cast(out)
+            }
+        };
+    }
+    zip!(zip8, u8, 16, 0 1 2 3 4 5 6 7);
+    zip!(zip16, u16, 8, 0 1 2 3);
+    zip!(zip32, u32, 4, 0 1);
+
+    #[inline(always)]
+    pub(super) fn transpose<const N: usize>(planes: &Planes, out: &mut [u64; STARTS]) {
+        // The order of pairs of starts after which the steps within halves end
+        // with consecutive codes. Hidden like the zeros, since compilers would
+        // otherwise turn the steps into more and smaller ones.
+        let order = black_box(u32x8::from_array([0, 2, 4, 6, 1, 3, 5, 7]));
+        let zero = black_box(u8x32::splat(0));
+        for (j, out) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let plane = |m: usize| u8x32::from_array(planes[m].as_chunks().0[j]);
+            let bytes = |m: usize, high| match m < N {
+                true => cast(cast::<_, u32x8>(zip8(plane(m), plane(m + 1), high)).shuffle(order)),
+                false => zero,
+            };
+            let out = out.as_chunks_mut::<4>().0;
+            let mut join = |i: usize, pairs: [u8x32; 4], high| {
+                let low = zip16(pairs[0], pairs[1], high);
+                let up = zip16(pairs[2], pairs[3], high);
+                out[2 * i] = cast(zip32(low, up, false));
+                out[2 * i + 1] = cast(zip32(low, up, true));
+            };
+            let pairs = [
+                bytes(0, false),
+                bytes(2, false),
+                bytes(4, false),
+                bytes(6, false),
+            ];
+            join(0, pairs, false);
+            join(2, pairs, true);
+            let pairs = [
+                bytes(0, true),
+                bytes(2, true),
+                bytes(4, true),
+                bytes(6, true),
+            ];
+            join(1, pairs, false);
+            join(3, pairs, true);
+        }
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
+use avx2::{gather, transpose};
+
+#[cfg(all(
+    feature = "simd",
+    not(all(target_arch = "x86_64", target_feature = "avx2"))
+))]
 #[inline(always)]
 fn gather<const N: usize>(slice: &Slice, grams: &[u8], out: &mut [u8; STARTS]) {
     use wide::u8x16;
@@ -148,7 +234,10 @@ fn gather<const N: usize>(slice: &Slice, grams: &[u8], out: &mut [u8; STARTS]) {
 }
 
 /// Join the first `N` planes to codes. The others count as zero.
-#[cfg(feature = "simd")]
+#[cfg(all(
+    feature = "simd",
+    not(all(target_arch = "x86_64", target_feature = "avx2"))
+))]
 #[inline(always)]
 fn transpose<const N: usize>(planes: &Planes, out: &mut [u64; STARTS]) {
     use wide::{bytemuck::cast, u8x16, u16x8, u32x4};
