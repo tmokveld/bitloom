@@ -2,7 +2,7 @@ use super::{Error, Strand, checked_k, choose};
 use crate::block::Block;
 use crate::dna::Record;
 use crate::format::{AcgtMsb, Format};
-use crate::window::{BLOCK_PLANES, LANES, Pair, STARTS, Tile, mask, tiles};
+use crate::window::{Aligned, BLOCK_PLANES, LANES, Pair, SHORT, STARTS, Tile, mask, short, tiles};
 use core::marker::PhantomData;
 
 /// Call a function with k as a constant, together with the number of copies
@@ -93,6 +93,14 @@ impl<F: Format> CodeScanner<F> {
     #[inline(always)]
     pub fn scan<'a>(&self, record: impl Into<Record<'a>>, mut visit: impl FnMut(usize, u64)) {
         let record = record.into();
+        if is_short(record, self.k()) {
+            return short_words::<F, 1>(
+                record,
+                self.k(),
+                #[inline(always)]
+                |start, [code]| visit(start, code),
+            );
+        }
         with_k!(
             self.k,
             PLANES,
@@ -112,6 +120,14 @@ impl<F: Format> CodeScanner<F> {
         mut visit: impl FnMut(usize, u64, u64),
     ) {
         let record = record.into();
+        if is_short(record, self.k()) {
+            return short_words::<F, 2>(
+                record,
+                self.k(),
+                #[inline(always)]
+                |start, [f, r]| visit(start, f, r),
+            );
+        }
         with_k!(
             self.k,
             PLANES,
@@ -156,6 +172,14 @@ impl<F: Format> CodeScanner<F> {
     #[inline(always)]
     pub fn blocks<'a>(&self, record: impl Into<Record<'a>>, mut visit: impl FnMut(&Block)) {
         let record = record.into();
+        if is_short(record, self.k()) {
+            return short_groups::<F, 1>(
+                record,
+                self.k(),
+                #[inline(always)]
+                |[a]| visit(&a),
+            );
+        }
         with_k!(
             self.k,
             BLOCK_PLANES,
@@ -176,6 +200,14 @@ impl<F: Format> CodeScanner<F> {
         mut visit: impl FnMut(&Block, &Block),
     ) {
         let record = record.into();
+        if is_short(record, self.k()) {
+            return short_groups::<F, 2>(
+                record,
+                self.k(),
+                #[inline(always)]
+                |[a, b]| visit(&a, &b),
+            );
+        }
         with_k!(
             self.k,
             BLOCK_PLANES,
@@ -218,7 +250,7 @@ fn words<F: Format, const K: usize, const PLANES: usize, const STRANDS: usize>(
         record,
         K,
         #[inline(always)]
-        |pos, mut live, tile| {
+        |pos, live, tile| {
             if live == u32::MAX {
                 let mut next = [0; STRANDS];
                 // One by one, since compilers do not reliably unroll a loop
@@ -233,14 +265,135 @@ fn words<F: Format, const K: usize, const PLANES: usize, const STRANDS: usize>(
                 row::<F, K, PLANES, STRANDS, 7>(pos, &tile, mask, &mut next, &mut visit);
                 return;
             }
-            while live != 0 {
-                // Neighbors with a hit.
-                let first = live.trailing_zeros();
-                let end = first + (live >> first).trailing_ones();
-                for j in first as usize..end as usize {
-                    visit(pos + j, tile.code::<F>(K, mask, j / 4, j % 4));
+            for r in 0..STARTS / 4 {
+                let hits = live >> (4 * r) & 15;
+                let start = pos + 4 * r;
+                if hits == 15 {
+                    visit(start, tile.code::<F>(K, mask, r, 0));
+                    visit(start + 1, tile.code::<F>(K, mask, r, 1));
+                    visit(start + 2, tile.code::<F>(K, mask, r, 2));
+                    visit(start + 3, tile.code::<F>(K, mask, r, 3));
+                    continue;
                 }
-                live &= u32::MAX.unbounded_shl(end);
+                for phase in 0..4 {
+                    if hits >> phase & 1 != 0 {
+                        visit(start + phase, tile.code::<F>(K, mask, r, phase));
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// Whether a record is best read without a buffer.
+#[inline(always)]
+fn is_short(record: Record<'_>, k: usize) -> bool {
+    record.len() < SHORT + k
+}
+
+/// The same as [`words`] for a short record and any k.
+#[inline(always)]
+fn short_words<F: Format, const STRANDS: usize>(
+    record: Record<'_>,
+    k: usize,
+    visit: impl FnMut(usize, [u64; STRANDS]),
+) {
+    match k {
+        ..30 => short_rows::<F, STRANDS, 1>(record, k, visit),
+        30..32 => short_rows::<F, STRANDS, 2>(record, k, visit),
+        _ => short_rows::<F, STRANDS, 4>(record, k, visit),
+    }
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn short_rows<F: Format, const STRANDS: usize, const WORDS: usize>(
+    record: Record<'_>,
+    k: usize,
+    mut visit: impl FnMut(usize, [u64; STRANDS]),
+) {
+    short::<F, STRANDS>(
+        record,
+        k,
+        #[inline(always)]
+        |pos, live, tile| {
+            short_row::<F, STRANDS, WORDS, 0>(pos, live, &tile, &mut visit);
+            short_row::<F, STRANDS, WORDS, 1>(pos, live, &tile, &mut visit);
+            short_row::<F, STRANDS, WORDS, 2>(pos, live, &tile, &mut visit);
+            short_row::<F, STRANDS, WORDS, 3>(pos, live, &tile, &mut visit);
+            short_row::<F, STRANDS, WORDS, 4>(pos, live, &tile, &mut visit);
+            short_row::<F, STRANDS, WORDS, 5>(pos, live, &tile, &mut visit);
+            short_row::<F, STRANDS, WORDS, 6>(pos, live, &tile, &mut visit);
+            short_row::<F, STRANDS, WORDS, 7>(pos, live, &tile, &mut visit);
+        },
+    );
+}
+
+/// Visit the starts of a row with a hit.
+#[inline(always)]
+fn short_row<F: Format, const STRANDS: usize, const WORDS: usize, const ROW: usize>(
+    pos: usize,
+    live: u32,
+    tile: &Aligned<STRANDS>,
+    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+) {
+    let (start, hits) = (pos + 4 * ROW, live >> (4 * ROW) & 15);
+    if hits == 0 {
+        return;
+    }
+    let codes = tile.row::<F, WORDS>(ROW);
+    if hits == 15 {
+        visit(start, codes[0]);
+        visit(start + 1, codes[1]);
+        visit(start + 2, codes[2]);
+        visit(start + 3, codes[3]);
+        return;
+    }
+    for (phase, codes) in codes.into_iter().enumerate() {
+        if hits >> phase & 1 != 0 {
+            visit(start + phase, codes);
+        }
+    }
+}
+
+/// The same as [`groups`] for a short record and any k.
+#[inline(always)]
+fn short_groups<F: Format, const STRANDS: usize>(
+    record: Record<'_>,
+    k: usize,
+    visit: impl FnMut([Block; STRANDS]),
+) {
+    match k {
+        ..30 => short_blocks::<F, STRANDS, 1>(record, k, visit),
+        30..32 => short_blocks::<F, STRANDS, 2>(record, k, visit),
+        _ => short_blocks::<F, STRANDS, 4>(record, k, visit),
+    }
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn short_blocks<F: Format, const STRANDS: usize, const WORDS: usize>(
+    record: Record<'_>,
+    k: usize,
+    mut visit: impl FnMut([Block; STRANDS]),
+) {
+    short::<F, STRANDS>(
+        record,
+        k,
+        #[inline(always)]
+        |pos, live, tile| {
+            for g in 0..STARTS / LANES {
+                let (start, live) = (pos + LANES * g, (live >> (LANES * g)) as u8);
+                if live == 0 {
+                    continue;
+                }
+                let codes = [0; LANES];
+                let mut blocks = [Block { start, live, codes }; STRANDS];
+                let rows = [tile.row::<F, WORDS>(2 * g), tile.row::<F, WORDS>(2 * g + 1)];
+                for (j, codes) in rows.as_flattened().iter().enumerate() {
+                    for (block, code) in blocks.iter_mut().zip(codes) {
+                        block.codes[j] = *code;
+                    }
+                }
+                visit(blocks);
             }
         },
     );

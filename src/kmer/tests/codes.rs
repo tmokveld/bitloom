@@ -2,6 +2,7 @@ use super::oracle::{self, code, opposite};
 use crate::dna::{PackedDna, Record};
 use crate::format::{AcgtLsb, AcgtMsb, ActgLsb, ActgMsb, Format};
 use crate::kmer::{Block, CodeScanner, DnaKmer, Strand};
+use crate::window::SHORT;
 
 type Hit = (usize, u64, u64);
 
@@ -105,7 +106,12 @@ fn every_format(text: &[u8], k: usize) {
 fn formats_inputs_and_lengths() {
     let mut draw = oracle::random(0x3c6e_f372);
     for k in 1..=32 {
-        for len in [0, k - 1, k, k + 1, 31 + k, 32 + k, 63, 64, 65, 96, 129, 200] {
+        for len in [0, k - 1, k, k + 1, 31 + k, 32 + k, 63, 64, 65, 96, 129] {
+            let breaks = [0, 0, 3, 40][draw() % 4];
+            every_format(&oracle::record(&mut draw, len, breaks), k);
+        }
+        // On both sides of the limit for short records.
+        for len in [SHORT + k - 1, SHORT + k, SHORT + k + 1, SHORT + 32 + k, 300] {
             let breaks = [0, 0, 3, 40][draw() % 4];
             every_format(&oracle::record(&mut draw, len, breaks), k);
         }
@@ -113,15 +119,36 @@ fn formats_inputs_and_lengths() {
 }
 
 #[test]
+fn buffers_meet_without_a_seam() {
+    let mut draw = oracle::random(0x1f83_d9ab);
+    for k in [1, 4, 16, 21, 28, 29, 30, 31, 32] {
+        for len in [1023 + k, 1024 + k, 1055 + k, 1056 + k, 2047 + k, 2200] {
+            for breaks in [0, 1, 40] {
+                every_format(&oracle::record(&mut draw, len, breaks), k);
+            }
+        }
+    }
+}
+
+#[test]
 fn one_break_at_every_offset() {
     let mut draw = oracle::random(0x510e_527f);
-    let clean = oracle::record(&mut draw, 131, 0);
+    let short = oracle::record(&mut draw, 131, 0);
+    let long = oracle::record(&mut draw, 1130, 0);
+    // The ends of the long record and the seam between its buffers.
+    let offsets = (0..40).chain(980..1130);
+    let texts = [
+        (short, (0..131).collect()),
+        (long, offsets.collect::<Vec<_>>()),
+    ];
     for k in [1, 2, 15, 16, 17, 29, 30, 31, 32] {
-        for i in 0..clean.len() {
-            let mut text = clean.clone();
-            text[i] = b"N\0\xffu-"[i % 5];
-            every_input::<AcgtMsb>(&text, k);
-            every_input::<ActgLsb>(&text, k);
+        for (clean, offsets) in &texts {
+            for &i in offsets {
+                let mut text = clean.clone();
+                text[i] = b"N\0\xffu-"[i % 5];
+                every_input::<AcgtMsb>(&text, k);
+                every_input::<ActgLsb>(&text, k);
+            }
         }
     }
 }

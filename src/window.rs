@@ -11,13 +11,16 @@
 //! big-endian load has the first base in the high digits, a little-endian
 //! load of bytes with their digits reversed has it in the low ones. The
 //! native format reads the forward strand from the record where it can.
+//! Short records take the simpler way in [`short`].
 
 use crate::dna::Record;
 use crate::format::{Encoding, Format, lsb};
 
 mod lanes;
+mod short;
 mod source;
 pub(crate) use lanes::Pair;
+pub(crate) use short::{Aligned, SHORT, short};
 use source::Bases;
 pub(crate) use source::block;
 

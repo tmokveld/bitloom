@@ -14,15 +14,13 @@ const STEP: usize = 32 * TILES;
 pub(super) struct Bases {
     pub(super) bytes: [u8; BYTES],
     flags: [[u8; 8]; BASES / 64],
-    /// Position from which the last 64 bases can be reused.
-    next: usize,
 }
 
 impl Bases {
+    // All zero, which is cheaper to set up than a copy of a constant.
     pub(super) const EMPTY: Self = Self {
         bytes: [0; BYTES],
         flags: [[0; 8]; BASES / 64],
-        next: usize::MAX,
     };
 
     #[inline(always)]
@@ -45,6 +43,7 @@ impl Bases {
     }
 
     /// Read the bases from `pos`, at least the first `32 * (tiles + 1)`.
+    /// Unless `pos` is zero, this must follow the load for `pos - STEP`.
     /// If the record has them as whole bytes, they are returned instead of
     /// being copied.
     #[inline(always)]
@@ -66,12 +65,11 @@ impl Bases {
     #[inline(always)]
     fn ascii<const CHECK: bool>(&mut self, text: &[u8], pos: usize, tiles: usize) {
         let mut have = 0;
-        if self.next == pos {
+        if pos > 0 {
             self.bytes.copy_within(BYTES - 16.., 0);
             self.flags[0] = self.flags[TILES / 2];
             have = BASES - STEP;
         }
-        self.next = pos + STEP;
         let text = text.get(pos..).unwrap_or_default();
         let end = BASES.min(32 * (tiles + 1));
         while have < end {

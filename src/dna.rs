@@ -91,7 +91,7 @@ pub(crate) fn pack128<F: Format, const CHECK: bool>(bytes: &[u8; 128]) -> ([u8; 
 /// Pack 1 to 32 bases, first base high. Digits and flags past the end are
 /// zero. `last` holds the last 32 bases of a record that has as many.
 #[inline(always)]
-fn pack_tail(tail: &[u8], last: Option<&[u8; 32]>) -> (u64, u32) {
+pub(crate) fn pack_tail(tail: &[u8], last: Option<&[u8; 32]>) -> (u64, u32) {
     let n = tail.len();
     debug_assert!((1..=32).contains(&n));
     if let Some(last) = last {
