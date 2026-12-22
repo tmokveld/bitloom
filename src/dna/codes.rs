@@ -41,10 +41,12 @@ fn copy_short(out: &mut [u8], bytes: [u8; 8]) {
 }
 
 /// Write codes and, with `CHECK`, one flag per base. Both slices fit the
-/// text. Returns whether all bases are valid.
+/// text. Returns whether all bases are valid. `last` holds the last 32 bases
+/// of a record that ends with the text and has as many.
 #[inline(always)]
 pub(super) fn fill<F: Format, const CHECK: bool>(
     text: &[u8],
+    last: Option<&[u8; 32]>,
     codes: &mut [u8],
     flags: &mut [u8],
 ) -> bool {
@@ -65,7 +67,7 @@ pub(super) fn fill<F: Format, const CHECK: bool>(
     let mut codes = codes.chunks_mut(8);
     let mut flags = flags.chunks_mut(4);
     let (blocks, tail) = rest.as_chunks::<32>();
-    let last = (!tail.is_empty()).then(|| (pack_tail(tail, text.last_chunk()), tail.len()));
+    let last = (!tail.is_empty()).then(|| (pack_tail(tail, last), tail.len()));
     let blocks = blocks.iter().map(|block| (pack(block), 32));
     for (((digits, live), n), out) in blocks.chain(last).zip(&mut codes) {
         copy_short(out, to_bytes::<F>(digits));
@@ -80,7 +82,7 @@ pub(super) fn fill<F: Format, const CHECK: bool>(
 }
 
 pub(super) fn fill_trusted<F: Format>(text: &[u8], codes: &mut [u8]) {
-    fill::<F, false>(text, codes, &mut []);
+    fill::<F, false>(text, text.last_chunk(), codes, &mut []);
 }
 
 fn sized(plane: &mut [u8], bytes: usize, what: &str) {
@@ -114,7 +116,7 @@ fn sized(plane: &mut [u8], bytes: usize, what: &str) {
 pub fn pack_codes<F: Format>(text: &[u8], codes: &mut [u8], validity: &mut [u8]) -> bool {
     sized(codes, text.len().div_ceil(4), "codes");
     sized(validity, text.len().div_ceil(8), "validity");
-    fill::<F, true>(text, codes, validity)
+    fill::<F, true>(text, text.last_chunk(), codes, validity)
 }
 
 /// Write the codes of a record known to contain only A, C, G and T in

@@ -18,11 +18,15 @@ use crate::format::{AcgtMsb, Format};
 use core::ops::Range;
 
 mod codes;
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", not(target_feature = "sse2")))]
 mod simd;
 #[cfg(test)]
 mod tests;
+#[cfg(all(feature = "simd", target_feature = "sse2"))]
+mod x86;
 pub use codes::{pack_codes, pack_codes_trusted};
+#[cfg(all(feature = "simd", target_feature = "sse2"))]
+use x86 as simd;
 
 /// Whether this build packs with vector instructions.
 pub(crate) const VECTORS: bool = cfg!(all(
@@ -73,9 +77,21 @@ pub(crate) fn pack128<F: Format, const CHECK: bool>(
     bytes: &[u8; 128],
     branch: bool,
 ) -> ([u8; 32], [u64; 2]) {
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            target_feature = "sse2"
+        )
+    ))]
     return simd::pack128::<F, CHECK>(bytes, branch);
-    #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            target_feature = "sse2"
+        )
+    )))]
     {
         let _ = branch;
         let blocks = [0, 1, 2, 3].map(|i| pack(&bytes.as_chunks().0[i]));
@@ -197,78 +213,54 @@ impl PackedDna {
     /// Replace the record, reusing both allocations. Capacity from previous
     /// records is retained even when the new record needs no validity plane.
     pub fn repack(&mut self, record: &[u8]) {
-        if !record.is_empty() && self.validity.capacity() >= record.len().div_ceil(8) {
-            // With room for the flags there is no need to look out for the
-            // first break. Every byte is overwritten.
-            self.len = record.len();
-            self.payload.resize(self.len.div_ceil(4), 0);
-            self.validity.resize(self.len.div_ceil(8), 0);
-            if codes::fill::<AcgtMsb, true>(record, &mut self.payload, &mut self.validity) {
-                self.validity.clear();
-            }
-            return;
-        }
-        self.payload.clear();
-        self.validity.clear();
         self.len = record.len();
-        self.payload.reserve_exact(self.len.div_ceil(4));
-        let rest = self.blocks(record, |block| {
-            let (digits, [a, b]) = pack128::<AcgtMsb, true>(block, true);
-            let flags = u128::from(b) << 64 | u128::from(a);
-            (digits, flags.to_le_bytes())
-        });
-        let tail = self.blocks(rest, |word| {
-            let (bits, valid) = pack(word);
-            (bits.to_be_bytes(), valid.to_le_bytes())
-        });
-        let n = tail.len();
-        if n == 0 {
-            return;
-        }
-        let (bits, valid) = pack_tail(tail, record.last_chunk());
-        self.payload
-            .extend_from_slice(&bits.to_be_bytes()[..n.div_ceil(4)]);
-        if valid != (1 << n) - 1 || !self.validity.is_empty() {
-            self.append_flags((self.len - n) / 8, &valid.to_le_bytes()[..n.div_ceil(8)]);
-        }
-    }
-
-    // Only the first break changes the storage decision. Once a bitmap
-    // exists, append both planes without inspecting each block's flags.
-    #[inline]
-    fn blocks<'a, const N: usize, const D: usize, const V: usize>(
-        &mut self,
-        record: &'a [u8],
-        encode: impl Fn(&[u8; N]) -> ([u8; D], [u8; V]),
-    ) -> &'a [u8] {
-        let (blocks, tail) = record.as_chunks::<N>();
-        let mut remaining = blocks.iter();
-        if self.validity.is_empty() {
-            for (i, block) in remaining.by_ref().enumerate() {
-                let (digits, flags) = encode(block);
-                self.payload.extend_from_slice(&digits);
-                if flags != [0xff; V] {
-                    self.append_flags((self.len - record.len()) / 8 + i * V, &flags);
+        let flags = self.len.div_ceil(8);
+        let room = self.validity.capacity() >= flags;
+        let mut done = 0;
+        if !room {
+            // Do not allocate room for the flags before the first break.
+            self.payload.clear();
+            self.payload.reserve_exact(self.len.div_ceil(4));
+            for block in record.as_chunks::<128>().0 {
+                let (digits, live) = pack128::<AcgtMsb, true>(block, true);
+                if live != [u64::MAX; 2] {
                     break;
                 }
+                self.payload.extend_from_slice(&digits);
+                done += block.len();
             }
         }
-        for block in remaining {
-            let (digits, flags) = encode(block);
-            self.payload.extend_from_slice(&digits);
-            self.validity.extend_from_slice(&flags);
+        // The rest has a break or is short. Fill slices of a known size,
+        // since compilers move the flags past an append byte by byte.
+        let rest = &record[done..];
+        let short = !room && rest.len() < 128;
+        let mut few = [0; 16];
+        let few = &mut few[..rest.len().div_ceil(8).min(16)];
+        if !room && !short {
+            self.start_flags(done);
         }
-        tail
+        // Every byte of the rest is overwritten.
+        self.payload.resize(self.len.div_ceil(4), 0);
+        let live = if short {
+            &mut *few
+        } else {
+            self.validity.resize(flags, 0);
+            &mut self.validity[done / 8..]
+        };
+        let codes = &mut self.payload[done / 4..];
+        if codes::fill::<AcgtMsb, true>(rest, record.last_chunk(), codes, live) {
+            self.validity.clear();
+        } else if short {
+            self.start_flags(done);
+            self.validity.extend_from_slice(few);
+        }
     }
 
-    #[inline]
-    fn append_flags(&mut self, offset: usize, flags: &[u8]) {
-        if self.validity.is_empty() {
-            // The first break certifies that all earlier words were clean.
-            self.validity.reserve_exact(self.len.div_ceil(8));
-            self.validity.resize(offset, 0xff);
-        }
-        self.validity.extend_from_slice(flags);
+    /// Allocate the flags of a record whose first `clean` bases are valid.
+    fn start_flags(&mut self, clean: usize) {
+        self.validity.clear();
+        self.validity.reserve_exact(self.len.div_ceil(8));
+        self.validity.resize(clean / 8, 0xff);
     }
 
     /// Number of positions, including invalid bases.

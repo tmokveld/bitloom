@@ -5,28 +5,13 @@ use wide::u8x16;
 #[inline]
 fn weighted(input: [u8; 16]) -> (u8x16, u8x16) {
     let x = u8x16::from_array(input) | u8x16::splat(32);
-    let (digits, live) = if cfg!(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        target_feature = "ssse3",
-        target_feature = "simd128"
-    )) {
-        let index = x & u8x16::splat(15);
-        let bases = u8x16::from_array(*b"\0a\0ct\0\0g\0\0\0\0\0\0\0\0");
-        let codes = u8x16::from_array([0, 0, 0, 1, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
-        // Check the whole byte, not just the low nibble. Unused table
-        // entries are zero and can never equal x after setting bit five.
-        let live = x.simd_eq(bases.shuffle(index));
-        (live & codes.shuffle(index), live)
-    } else {
-        // Baseline x86-64 has vector compares but no byte shuffle.
-        let a = x.simd_eq(u8x16::splat(b'a'));
-        let c = x.simd_eq(u8x16::splat(b'c'));
-        let g = x.simd_eq(u8x16::splat(b'g'));
-        let t = x.simd_eq(u8x16::splat(b't'));
-        let low = (c | t) & u8x16::splat(1);
-        let high = (g | t) & u8x16::splat(2);
-        (low | high, a | c | g | t)
-    };
+    let index = x & u8x16::splat(15);
+    let bases = u8x16::from_array(*b"\0a\0ct\0\0g\0\0\0\0\0\0\0\0");
+    let codes = u8x16::from_array([0, 0, 0, 1, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Check the whole byte, not just the low nibble. Unused table entries
+    // are zero and can never equal x after setting bit five.
+    let live = x.simd_eq(bases.shuffle(index));
+    let digits = live & codes.shuffle(index);
     let pairs = u8x16::from_array([64, 16, 4, 1, 64, 16, 4, 1, 64, 16, 4, 1, 64, 16, 4, 1]);
     let flags = u8x16::from_array([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]);
     (digits * pairs, live & flags)

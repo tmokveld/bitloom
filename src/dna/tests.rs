@@ -59,9 +59,11 @@ fn check_image(dna: &PackedDna, input: &[u8]) {
 fn every_byte_in_every_lane_and_partial_word() {
     let mut dna = PackedDna::default();
     for seed in 0..=255u8 {
-        let bytes: [u8; 64] = std::array::from_fn(|i| seed.wrapping_add((i * 17) as u8));
+        // A block of 128, one of 32 and a tail.
+        let bytes: [u8; 175] = std::array::from_fn(|i| seed.wrapping_add((i * 17) as u8));
         dna.repack(&bytes);
         check_image(&dna, &bytes);
+        every_format(&bytes);
     }
     let mut bytes: [u8; 130] = std::array::from_fn(|i| b"AtgcCatG"[i % 8]);
     for n in 0..=bytes.len() {
@@ -208,19 +210,33 @@ fn formats<F: crate::format::Format>(text: &[u8]) {
     }
 }
 
+fn every_format(text: &[u8]) {
+    use crate::format::{AcgtLsb, AcgtMsb, ActgLsb, ActgMsb};
+    formats::<AcgtMsb>(text);
+    formats::<AcgtLsb>(text);
+    formats::<ActgMsb>(text);
+    formats::<ActgLsb>(text);
+}
+
 #[test]
 fn codes_in_every_format() {
-    use crate::format::{AcgtLsb, AcgtMsb, ActgLsb, ActgMsb};
     use crate::kmer::tests::oracle::{random, record};
     let mut draw = random(0x428a_2f98);
     for len in (0..=140).chain([255, 256, 257, 1000]) {
         for breaks in [0, 6, 120] {
-            let text = record(&mut draw, len, breaks);
-            formats::<AcgtMsb>(&text);
-            formats::<AcgtLsb>(&text);
-            formats::<ActgMsb>(&text);
-            formats::<ActgLsb>(&text);
+            every_format(&record(&mut draw, len, breaks));
         }
+    }
+    // One break at every offset. The first may start the flags anywhere.
+    let mut dna = PackedDna::default();
+    let mut text = record(&mut draw, 300, 0);
+    for i in 0..text.len() {
+        let base = std::mem::replace(&mut text[i], b'N');
+        every_format(&text);
+        check_image(&PackedDna::encode(&text), &text);
+        dna.repack(&text);
+        check_image(&dna, &text);
+        text[i] = base;
     }
 }
 
