@@ -250,8 +250,8 @@ impl PackedDna {
     }
 
     // Only the first break changes the storage decision. Once a bitmap
-    // exists, fill both planes without inspecting each block's flags. They
-    // have their size by then, since compilers may move the flags past an
+    // exists, write both planes without inspecting each block's flags. It has
+    // its size by then, since compilers for x86-64 may move the flags past an
     // append one byte at a time.
     #[inline]
     fn blocks<'a, const N: usize, const D: usize, const V: usize>(
@@ -271,15 +271,13 @@ impl PackedDna {
                 }
             }
         }
-        if remaining.len() > 0 {
-            let (codes, flags) = (self.payload.len(), self.validity.len());
-            self.payload.resize(codes + D * remaining.len(), 0);
-            self.validity.resize(flags + V * remaining.len(), 0);
-            let codes = self.payload[codes..].as_chunks_mut::<D>().0;
-            let flags = self.validity[flags..].as_chunks_mut::<V>().0;
-            for ((block, codes), flags) in remaining.zip(codes).zip(flags) {
-                (*codes, *flags) = encode(block);
-            }
+        let start = self.validity.len();
+        self.validity.resize(start + V * remaining.len(), 0);
+        let planes = self.validity[start..].as_chunks_mut().0;
+        for (block, plane) in remaining.zip(planes) {
+            let (digits, flags) = encode(block);
+            *plane = flags;
+            self.payload.extend_from_slice(&digits);
         }
         tail
     }

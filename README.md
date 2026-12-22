@@ -63,7 +63,7 @@ fn main() -> Result<(), Error> {
 
 Enable `features = ["simd"]` on the dependency to use vector instructions through `wide`. They are selected at compile time (AArch64 NEON, x86 SSE2 and later, or WebAssembly SIMD128). There is no runtime CPU probe. `bitloom::backend()` names the choice. Results do not depend on it.
 
-**Measure before enabling it on x86-64.** The vector code was tuned on Apple silicon. On AMD Zen 3 and Zen 4, builds with `target-cpu=native` pack about twice as fast without the feature, and scans of blocks and single words are also faster without it. Only spaced masks gain, by 10–20% on records without breaks. On Zen 3 also pass `-C target-feature=-sse4a` with `target-cpu=native`, or packing becomes many times slower.
+It speeds up packing, scans of ASCII records and spaced masks, on AArch64 as well as on x86-64. Scans of packed records for contiguous k-mers take the same time with and without it. Builds for x86-64 are limited to SSE2 by default. Pass `-C target-cpu=x86-64-v3` or `native` to allow AVX2, with which packing is a few times faster again.
 
 For short-circuiting or resumable processing, prefer `DnaKmers`.
 

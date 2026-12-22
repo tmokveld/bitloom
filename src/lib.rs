@@ -6,9 +6,9 @@
 //! [`kmer::DnaKmerScanner`], a [`kmer::CodeScanner`] for bare codes in any
 //! [`format`](mod@format) or a [`spaced::SpacedScanner`] for one or more
 //! masks. All of them read ASCII and packed records alike. The optional
-//! `simd` feature uses vector instructions. It speeds up most scans on
-//! AArch64, but on x86-64 so far only those of masks. Positions always
-//! refer to the original input.
+//! `simd` feature uses vector instructions. It speeds up packing and scans
+//! of ASCII records and of masks. Positions always refer to the original
+//! input.
 #![forbid(unsafe_code)]
 
 mod block;
