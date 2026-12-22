@@ -4,12 +4,14 @@
 //! both halves of it and adds the products, which puts copies of the four
 //! digits side by side in its second byte. No two copies overlap, so nothing
 //! carries into that byte. The other copies fall outside of it.
-use crate::format::{Encoding, Format, lsb};
+use crate::format::{AcgtMsb, Encoding, Format, lsb};
+use wide::bytemuck::cast;
+use wide::{i16x8, i32x4, i32x8, u8x16, u16x8};
 
 #[cfg(target_feature = "avx2")]
-pub(super) use avx2::{pack, pack128};
+pub(super) use avx2::pack128;
 #[cfg(not(target_feature = "avx2"))]
-pub(super) use sse2::{pack, pack128};
+pub(super) use sse2::pack128;
 
 /// The digit of each letter, by its low four bits.
 const fn digits<F: Format>() -> [u8; 16] {
@@ -32,53 +34,69 @@ const fn factors<F: Format>() -> [i16; 2] {
     }
 }
 
+/// The digits of 16 bases, zero for a break, and one flag for each.
+/// Without `CHECK` all count as valid, and other bytes have any digit.
+#[inline(always)]
+fn classify<F: Format, const CHECK: bool>(bytes: &[u8; 16]) -> (u8x16, u32) {
+    let x = u8x16::from_array(*bytes) | const { u8x16::splat(32) };
+    if cfg!(target_feature = "ssse3") {
+        let index = x & const { u8x16::splat(15) };
+        let digits = const { u8x16::from_array(digits::<F>()) }.shuffle(index);
+        if !CHECK {
+            return (digits, 0xffff);
+        }
+        let live = x.simd_eq(const { u8x16::from_array(LETTERS) }.shuffle(index));
+        return (digits & live, live.to_bitmask());
+    }
+    // Baseline x86-64 has compares but no byte shuffle.
+    let [a, c, g, t] = b"acgt".map(|letter| x.simd_eq(u8x16::splat(letter)));
+    let (low, high) = match F::ENCODING {
+        Encoding::Acgt => (c | t, g | t),
+        Encoding::Actg => (c | g, g | t),
+    };
+    let digits = low & const { u8x16::splat(1) } | high & const { u8x16::splat(2) };
+    let live = if CHECK {
+        (a | c | g | t).to_bitmask()
+    } else {
+        0xffff
+    };
+    (digits, live)
+}
+
+/// Four digits at a time, as 32-bit integers.
+#[inline(always)]
+fn fours<F: Format>(digits: u8x16) -> i32x4 {
+    let factors = const {
+        let [a, b] = factors::<F>();
+        i16x8::from_array([a, b, a, b, a, b, a, b])
+    };
+    let sums: u16x8 = cast(cast::<_, i16x8>(digits).dot(factors));
+    cast(sums >> 8u32)
+}
+
+/// Reads 16 bases at a time at every level. A short record was just copied
+/// in such parts, and a wider load would have to wait for them.
+#[inline]
+pub(super) fn pack(bytes: &[u8; 32]) -> (u64, u32) {
+    let halves = bytes.as_chunks().0;
+    let (a, live) = classify::<AcgtMsb, true>(&halves[0]);
+    let (b, more) = classify::<AcgtMsb, true>(&halves[1]);
+    let pair = [a, b].map(fours::<AcgtMsb>);
+    let words = i16x8::from_i32x8_saturate(cast::<_, i32x8>(pair));
+    let bytes = u8x16::narrow_i16x8(words, words).to_array();
+    (
+        u64::from_be_bytes(bytes.as_chunks().0[0]),
+        live | more << 16,
+    )
+}
+
 /// 16 bases at a time. The flags cost too little to branch on them.
 #[cfg(not(target_feature = "avx2"))]
 mod sse2 {
-    use super::{LETTERS, digits, factors};
-    use crate::format::{AcgtMsb, Encoding, Format};
+    use super::{classify, fours};
+    use crate::format::Format;
     use wide::bytemuck::cast;
-    use wide::{i16x8, i32x4, i32x8, u8x16, u16x8};
-
-    /// The digits of 16 bases, zero for a break, and one flag for each.
-    /// Without `CHECK` all count as valid, and other bytes have any digit.
-    #[inline(always)]
-    fn classify<F: Format, const CHECK: bool>(bytes: &[u8; 16]) -> (u8x16, u32) {
-        let x = u8x16::from_array(*bytes) | const { u8x16::splat(32) };
-        if cfg!(target_feature = "ssse3") {
-            let index = x & const { u8x16::splat(15) };
-            let digits = const { u8x16::from_array(digits::<F>()) }.shuffle(index);
-            if !CHECK {
-                return (digits, 0xffff);
-            }
-            let live = x.simd_eq(const { u8x16::from_array(LETTERS) }.shuffle(index));
-            return (digits & live, live.to_bitmask());
-        }
-        // Baseline x86-64 has compares but no byte shuffle.
-        let [a, c, g, t] = b"acgt".map(|letter| x.simd_eq(u8x16::splat(letter)));
-        let (low, high) = match F::ENCODING {
-            Encoding::Acgt => (c | t, g | t),
-            Encoding::Actg => (c | g, g | t),
-        };
-        let digits = low & const { u8x16::splat(1) } | high & const { u8x16::splat(2) };
-        let live = if CHECK {
-            (a | c | g | t).to_bitmask()
-        } else {
-            0xffff
-        };
-        (digits, live)
-    }
-
-    /// Four digits at a time, as 32-bit integers.
-    #[inline(always)]
-    fn fours<F: Format>(digits: u8x16) -> i32x4 {
-        let factors = const {
-            let [a, b] = factors::<F>();
-            i16x8::from_array([a, b, a, b, a, b, a, b])
-        };
-        let sums: u16x8 = cast(cast::<_, i16x8>(digits).dot(factors));
-        cast(sums >> 8u32)
-    }
+    use wide::{i16x8, i32x8, u8x16};
 
     /// The bytes of 64 bases, and one flag for each.
     #[inline(always)]
@@ -93,20 +111,6 @@ mod sse2 {
         (
             u8x16::narrow_i16x8(words(0), words(2)).to_array(),
             flags(0) | flags(1) | flags(2) | flags(3),
-        )
-    }
-
-    #[inline]
-    pub(in crate::dna) fn pack(bytes: &[u8; 32]) -> (u64, u32) {
-        let halves = bytes.as_chunks().0;
-        let (a, live) = classify::<AcgtMsb, true>(&halves[0]);
-        let (b, more) = classify::<AcgtMsb, true>(&halves[1]);
-        let pair = [a, b].map(fours::<AcgtMsb>);
-        let words = i16x8::from_i32x8_saturate(cast::<_, i32x8>(pair));
-        let bytes = u8x16::narrow_i16x8(words, words).to_array();
-        (
-            u64::from_be_bytes(bytes.as_chunks().0[0]),
-            live | more << 16,
         )
     }
 
@@ -127,7 +131,7 @@ mod sse2 {
 #[cfg(target_feature = "avx2")]
 mod avx2 {
     use super::{LETTERS, digits, factors};
-    use crate::format::{AcgtMsb, Format};
+    use crate::format::Format;
     use wide::bytemuck::cast;
     use wide::{i16x16, u8x32, u16x16, u32x8};
 
@@ -166,18 +170,6 @@ mod avx2 {
     #[inline(always)]
     fn second_byte(sums: u32x8) -> u32x8 {
         cast(cast::<_, u16x16>(sums) >> 8u32)
-    }
-
-    #[inline]
-    pub(in crate::dna) fn pack(bytes: &[u8; 32]) -> (u64, u32) {
-        let (digits, live) = classify::<AcgtMsb, true>(bytes);
-        // The last byte first, for a big-endian integer.
-        const LAST: u8x32 = twice([13, 9, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        const JOIN: u32x8 = u32x8::from_array([4, 0, 0, 0, 0, 0, 0, 0]);
-        let bytes: u8x32 = cast(sums::<AcgtMsb>(digits));
-        let bytes: u32x8 = cast(bytes.swizzle_half_relaxed(LAST));
-        let [word, ..]: [u64; 4] = cast(bytes.shuffle(JOIN));
-        (word, live)
     }
 
     #[inline(always)]
