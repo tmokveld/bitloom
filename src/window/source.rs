@@ -79,7 +79,7 @@ impl Bases {
             let digits = self.bytes[at / 4..].first_chunk_mut().unwrap();
             let flags = self.flags[at / 64..].first_chunk_mut().unwrap();
             if let Some(block) = rest.first_chunk() {
-                let packed = pack128::<AcgtMsb, CHECK>(block);
+                let packed = pack128::<AcgtMsb, CHECK>(block, true);
                 *digits = packed.0;
                 if CHECK {
                     *flags = packed.1.map(u64::to_le_bytes);
@@ -153,8 +153,8 @@ pub(crate) fn block(record: Record<'_>, pos: usize) -> ([u8; 32], u128) {
         (digits, flags & live)
     };
     match record {
-        Record::Ascii(text) => ascii(pack128::<AcgtMsb, true>(&load(text, pos))),
-        Record::Trusted(text) => ascii(pack128::<AcgtMsb, false>(&load(text, pos))),
+        Record::Ascii(text) => ascii(pack128::<AcgtMsb, true>(&load(text, pos), true)),
+        Record::Trusted(text) => ascii(pack128::<AcgtMsb, false>(&load(text, pos), true)),
         Record::Packed(view) => {
             let (payload, validity, dp, dv) = view.planes();
             let bit = dp + 2 * pos;

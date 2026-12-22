@@ -68,13 +68,18 @@ pub(crate) fn pack(bytes: &[u8; 32]) -> (u64, u32) {
 
 /// Pack 128 bases to the bytes of `F`, with one flag per base. Without
 /// `CHECK` every byte counts as valid, and one that is no letter of DNA
-/// gives any digit.
+/// gives any digit. `branch` allows a branch on whether there is a break,
+/// which is faster if it can be predicted.
 #[inline(always)]
-pub(crate) fn pack128<F: Format, const CHECK: bool>(bytes: &[u8; 128]) -> ([u8; 32], [u64; 2]) {
+pub(crate) fn pack128<F: Format, const CHECK: bool>(
+    bytes: &[u8; 128],
+    branch: bool,
+) -> ([u8; 32], [u64; 2]) {
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
-    return simd::pack128::<F, CHECK>(bytes);
+    return simd::pack128::<F, CHECK>(bytes, branch);
     #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
     {
+        let _ = branch;
         let blocks = [0, 1, 2, 3].map(|i| pack(&bytes.as_chunks().0[i]));
         let mut digits = [0; 32];
         for (out, block) in digits.as_chunks_mut().0.iter_mut().zip(blocks) {
@@ -194,12 +199,23 @@ impl PackedDna {
     /// Replace the record, reusing both allocations. Capacity from previous
     /// records is retained even when the new record needs no validity plane.
     pub fn repack(&mut self, record: &[u8]) {
+        if !record.is_empty() && self.validity.capacity() >= record.len().div_ceil(8) {
+            // With room for the flags there is no need to look out for the
+            // first break. Every byte is overwritten.
+            self.len = record.len();
+            self.payload.resize(self.len.div_ceil(4), 0);
+            self.validity.resize(self.len.div_ceil(8), 0);
+            if codes::fill::<AcgtMsb, true>(record, &mut self.payload, &mut self.validity) {
+                self.validity.clear();
+            }
+            return;
+        }
         self.payload.clear();
         self.validity.clear();
         self.len = record.len();
         self.payload.reserve_exact(self.len.div_ceil(4));
         let rest = self.blocks(record, |block| {
-            let (digits, [a, b]) = pack128::<AcgtMsb, true>(block);
+            let (digits, [a, b]) = pack128::<AcgtMsb, true>(block, true);
             let flags = u128::from(b) << 64 | u128::from(a);
             (digits, flags.to_le_bytes())
         });

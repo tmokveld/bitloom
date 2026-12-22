@@ -266,7 +266,7 @@ fn words<F: Format, const K: usize, const PLANES: usize, const STRANDS: usize>(
                 return;
             }
             for r in 0..STARTS / 4 {
-                let hits = live >> (4 * r) & 15;
+                let mut hits = live >> (4 * r) & 15;
                 let start = pos + 4 * r;
                 if hits == 15 {
                     visit(start, tile.code::<F>(K, mask, r, 0));
@@ -275,10 +275,10 @@ fn words<F: Format, const K: usize, const PLANES: usize, const STRANDS: usize>(
                     visit(start + 3, tile.code::<F>(K, mask, r, 3));
                     continue;
                 }
-                for phase in 0..4 {
-                    if hits >> phase & 1 != 0 {
-                        visit(start + phase, tile.code::<F>(K, mask, r, phase));
-                    }
+                while hits != 0 {
+                    let phase = hits.trailing_zeros() as usize;
+                    visit(start + phase, tile.code::<F>(K, mask, r, phase));
+                    hits &= hits - 1;
                 }
             }
         },

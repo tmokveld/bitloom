@@ -146,6 +146,7 @@ mod nibbles {
     #[inline(always)]
     pub(in crate::dna) fn pack128<F: Format, const CHECK: bool>(
         bytes: &[u8; 128],
+        branch: bool,
     ) -> ([u8; 32], [u64; 2]) {
         let load = |i: usize| u8x16::from_array(bytes.as_chunks().0[i]);
         // The base that goes to the higher bits, then the other.
@@ -185,7 +186,7 @@ mod nibbles {
         // Mostly there is no break, and the flags take a third of the work.
         let all = mixed[0] & mixed[1] & mixed[2] & mixed[3];
         const FLAGS: u128 = u128::from_ne_bytes([0x44; 16]);
-        if u128::from_ne_bytes(all.to_array()) & FLAGS == FLAGS {
+        if branch && u128::from_ne_bytes(all.to_array()) & FLAGS == FLAGS {
             return (codes, [u64::MAX; 2]);
         }
         // The flags of two, then four, then eight bases, first base low.

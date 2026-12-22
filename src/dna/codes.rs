@@ -43,14 +43,19 @@ fn copy_short(out: &mut [u8], bytes: [u8; 8]) {
 /// Write codes and, with `CHECK`, one flag per base. Both slices fit the
 /// text. Returns whether all bases are valid.
 #[inline(always)]
-fn fill<F: Format, const CHECK: bool>(text: &[u8], codes: &mut [u8], flags: &mut [u8]) -> bool {
+pub(super) fn fill<F: Format, const CHECK: bool>(
+    text: &[u8],
+    codes: &mut [u8],
+    flags: &mut [u8],
+) -> bool {
     let mut clean = true;
     let (blocks, rest) = text.as_chunks::<128>();
     let (out, codes) = codes.split_at_mut(32 * blocks.len());
     let (live, flags) = flags.split_at_mut(if CHECK { 16 * blocks.len() } else { 0 });
     let mut live = live.as_chunks_mut::<16>().0.iter_mut();
-    for (block, out) in blocks.iter().zip(out.as_chunks_mut::<32>().0) {
-        let (digits, [a, b]) = pack128::<F, CHECK>(block);
+    for (i, (block, out)) in blocks.iter().zip(out.as_chunks_mut::<32>().0).enumerate() {
+        // Nothing predicts a branch on the first block of many records.
+        let (digits, [a, b]) = pack128::<F, CHECK>(block, i > 0);
         *out = digits;
         if let Some(live) = live.next() {
             clean &= a & b == u64::MAX;

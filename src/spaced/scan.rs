@@ -286,16 +286,38 @@ impl<F: Format> SpacedScanner<F> {
             record,
             #[inline(always)]
             |pos, windows| {
-                let mut full = true;
+                let (mut all, mut any) = (u128::MAX, 0);
                 for (mask, (codes, live)) in codes.iter_mut().zip(&mut live).enumerate() {
                     *live = self.codes(mask, record, pos, windows, codes);
-                    full &= *live == [u128::MAX; STRANDS];
+                    all = live.iter().fold(all, |all, live| all & live);
+                    any = live.iter().fold(any, |any, live| any | live);
                 }
+                // Most breaks are in no window of a start or in those of all
+                // masks. Only the others need a look at each mask.
+                let (all, any) = (halves(all), halves(any));
                 for j in 0..STARTS {
-                    for (mask, (codes, live)) in codes.iter().zip(&live).enumerate() {
-                        let live = live.map(|live| full || live >> j & 1 != 0);
-                        if live != [false; STRANDS] {
-                            visit(pos + j, mask, codes.each_ref().map(|codes| codes[j]), live);
+                    let at = |mask: usize| codes[mask].each_ref().map(|codes| codes[j]);
+                    if all[j / 64] >> (j % 64) & 1 != 0 {
+                        for mask in 0..codes.len() {
+                            visit(pos + j, mask, at(mask), [true; STRANDS]);
+                        }
+                        continue;
+                    }
+                    if any[j / 64] >> (j % 64) & 1 == 0 {
+                        continue;
+                    }
+                    let bit = |live: u128| halves(live)[j / 64] >> (j % 64) & 1;
+                    for (i, live) in live.chunks(64).enumerate() {
+                        // Gather first. A branch per mask is hard to predict.
+                        let mut hits = 0;
+                        for (mask, live) in live.iter().enumerate() {
+                            hits |= live.iter().fold(0, |any, live| any | bit(*live)) << mask;
+                        }
+                        while hits != 0 {
+                            let mask = hits.trailing_zeros() as usize;
+                            let live = live[mask].map(|live| bit(live) != 0);
+                            visit(pos + j, 64 * i + mask, at(64 * i + mask), live);
+                            hits &= hits - 1;
                         }
                     }
                 }
@@ -383,6 +405,11 @@ impl<F: Format> SpacedScanner<F> {
             visit(STARTS * i, &mut windows);
         }
     }
+}
+
+#[inline(always)]
+fn halves(flags: u128) -> [u64; 2] {
+    [flags as u64, (flags >> 64) as u64]
 }
 
 /// The input around 128 starts.
