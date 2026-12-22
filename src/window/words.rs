@@ -296,11 +296,11 @@ fn four<F: Format, const STRANDS: usize>(
 
 /// The payload of a record from which a scan can read its codes as they are:
 /// packed bases without breaks from a whole byte on, for one strand in the
-/// native format. AArch64 has no use for it, see the [module](self).
+/// native format. For AArch64 this only pays in short records, see the
+/// [module](self).
 #[inline(always)]
 pub(crate) fn payload<'a, F: Format, const STRANDS: usize>(record: Record<'a>) -> Option<&'a [u8]> {
     if STRANDS == 1
-        && !cfg!(target_arch = "aarch64")
         && native::<F>(false)
         && let Record::Packed(view) = record
         && let (bytes, [], 0, _) = view.planes()
@@ -479,7 +479,7 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
     // Compilers know that the low five bits of a first start are zero. On AArch64
     // they then insert the rest of a position there, which takes two
     // instructions. If they do not know, they add.
-    let mut pos = if cfg!(target_arch = "aarch64") {
+    let origin = if cfg!(target_arch = "aarch64") {
         core::hint::black_box(0)
     } else {
         0
@@ -492,8 +492,7 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
                 shared = chunk.fill::<F>(&own, STARTS * i, k, tiles - i);
             }
             let tile = chunk.tile_bytes::<F>(shared, i);
-            full::<F, PLANES, STRANDS>(tile, pos, k, masks, visit);
-            pos += STARTS;
+            full::<F, PLANES, STRANDS>(tile, origin + STARTS * i, k, masks, visit);
         }
         return;
     }
@@ -503,11 +502,11 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
         }
         let live = chunk.live[i % TILES];
         let tile = chunk.tile_bytes::<F>(shared, i);
+        let pos = origin + STARTS * i;
         if live == u32::MAX {
             full::<F, PLANES, STRANDS>(tile, pos, k, masks, visit);
         } else if live != 0 {
             part::<F, PLANES, STRANDS>(tile, live, pos, k, masks, visit);
         }
-        pos += STARTS;
     }
 }

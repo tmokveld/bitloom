@@ -88,6 +88,17 @@ fn padding(k: u8) -> u32 {
 /// known to differ.
 #[inline(always)]
 pub(crate) fn choose(forward: u64, reverse: u64, tie: bool) -> (u64, Strand) {
+    if !cfg!(target_arch = "aarch64") {
+        // Compilers for x86-64 make better vectors of this.
+        let strand = if forward == reverse {
+            Strand::Palindrome
+        } else if forward > reverse {
+            Strand::Reverse
+        } else {
+            Strand::Forward
+        };
+        return (forward.min(reverse), strand);
+    }
     // Both results from one comparison. Compilers do not see that a minimum and
     // `forward > reverse` need the same one, and the loops of a scan are
     // limited by instructions that use its flags.

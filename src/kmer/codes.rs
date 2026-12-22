@@ -236,7 +236,10 @@ fn words<F: Format, const STRANDS: usize>(
     split: bool,
     mut visit: impl FnMut(usize, [u64; STRANDS], bool),
 ) {
-    if let Some(bytes) = window::payload::<F, STRANDS>(record) {
+    // The loop over a buffer is faster on AArch64, if it can run for a while.
+    if (!cfg!(target_arch = "aarch64") || is_short(record, k))
+        && let Some(bytes) = window::payload::<F, STRANDS>(record)
+    {
         let starts = (record.len() + 1).saturating_sub(k);
         return window::unbuffered::<F, STRANDS>(bytes, starts, k, split, visit);
     }
