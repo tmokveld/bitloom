@@ -49,9 +49,11 @@ const MASKS: [&str; 4] = [
     "1111011010110111010111011101101",
 ];
 
+type MaskScan = fn(Record<'_>, &SpacedScanner) -> u64;
+
 // ASCII and packed records share these, and so do one mask and a set, since
 // every further scan takes time to compile.
-const MASK_SCANS: [(&str, fn(Record<'_>, &SpacedScanner) -> u64); 3] = [
+const MASK_SCANS: [(&str, MaskScan); 3] = [
     ("forward", spaced),
     ("both", spaced_both),
     ("canonical", spaced_canonical),
