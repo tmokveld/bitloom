@@ -17,9 +17,10 @@ Record the revision, CPU, compiler and `RUSTFLAGS` with the CSV. The bench profi
 
 ```sh
 python3 tools/kmer-bench/compare.py main --features simd
+python3 tools/kmer-bench/compare.py main --features default simd
 ```
 
-The [benchmark workflow](../../.github/workflows/benchmark.yml) runs it for each push to main and each pull request. Spaced masks are not timed yet.
+The second form also compares the two sets of features with each other. All four binaries take turns, so their rates are from one machine. The [benchmark workflow](../../.github/workflows/benchmark.yml) runs it for each push to main and each pull request. `--save` keeps the rates of every lap.
 
 ## What is timed
 
@@ -38,6 +39,9 @@ The [benchmark workflow](../../.github/workflows/benchmark.yml) runs it for each
 | `packed-forward` | Visit positioned forward words in a resident packed record. |
 | `packed-canonical` | Visit positioned canonical keys and strands in a resident packed record. |
 | `packed-both` | Visit each position and both words in a resident packed record. |
+| `mask-forward`, `mask-both`, `mask-canonical` | Scan ASCII with a `SpacedScanner` for one mask. `canonical` skips windows with one valid strand. |
+| `masks-forward`, `masks-both`, `masks-canonical` | The same for a set of four masks. |
+| `packed-mask-*`, `packed-masks-*` | The same six on a resident packed record. |
 
 The batch rows share one scanner per k and workload, constructed outside the clock from a k that the compiler does not know. Compare them to the corresponding fold rows in the same launch.
 
@@ -45,11 +49,13 @@ The batch rows share one scanner per k and workload, constructed outside the clo
 
 Each pass folds keys and record-relative starts into a wrapping checksum, also including strand for canonical scans. Inputs, k and results pass through `black_box`. There is no output vector. Before timing, the harness checks the complete fold and batch streams against `next()`, checks all positions and words against re-encoding, compares canonical choices with a separately complemented byte sequence and checks all reductions. The library tests supply the independent packing oracle.
 
-For each operation the harness warms up by doubling the number of passes until a sample takes at least 4 ms. It then rotates operation order over thirteen rounds and reports rates from the median elapsed time. `Mbase/s` counts millions of **logical positions** per second, including invalid bytes and incomplete windows, not packed bytes read. `Mkey/s` counts millions of **emitted windows** per second, once per pair for both-strand scans. Neither includes data generation, validation, parsing or I/O.
+The masks have a weight of 22 and a span of 31, and k in their rows is the weight. Their scans are checked against `Mask::encode` on every window and on the complemented record.
+
+For each operation the harness warms up by doubling the number of passes until a sample takes at least 4 ms. It then rotates the order over as many rounds as there are operations, thirteen or twelve for masks, and reports rates from the median elapsed time. `Mbase/s` counts millions of **logical positions** per second, including invalid bytes and incomplete windows, not packed bytes read. `Mkey/s` counts millions of **emitted windows** per second, once per pair for both-strand scans and once per mask. Neither includes data generation, validation, parsing or I/O.
 
 ## Fixed workloads
 
-[The generator](bench.rs) uses xorshift32 with seed `0x6b6d6572` and 307,200 input bytes per pass.
+Masks are timed on `uniform` and `mixed-n`. [The generator](bench.rs) uses xorshift32 with seed `0x6b6d6572` and 307,200 input bytes per pass.
 
 - `uniform`: one pseudorandom ACGT record at k=1, 15, 31 and 32. The endpoints exercise the smallest and full-width masks.
 - `reads150`: the same bytes as 2,048 separate 150-base reads at k=31. No windows cross record boundaries.

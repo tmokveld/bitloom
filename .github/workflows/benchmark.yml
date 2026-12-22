@@ -16,7 +16,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Runs of one branch against different revisions do not wait for each other.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.base }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -25,15 +26,14 @@ jobs:
       fail-fast: false
       matrix:
         target:
+          - { name: x86-64, runner: ubuntu-24.04, flags: '' }
           - { name: x86-64-v3, runner: ubuntu-24.04, flags: -C target-cpu=x86-64-v3 }
           - { name: arm64-linux, runner: ubuntu-24.04-arm, flags: '' }
-        features: ['', simd]
-    name: revisions (${{ matrix.target.name }}, ${{ matrix.features || 'default' }})
+    name: revisions (${{ matrix.target.name }})
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 45
     env:
       RUSTFLAGS: ${{ matrix.target.flags }}
-      FEATURES: ${{ matrix.features }}
       BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -47,10 +47,11 @@ jobs:
           git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=HEAD^
           mkdir -p results
           { rustc -Vv; echo "RUSTFLAGS=$RUSTFLAGS"; lscpu; } > results/machine.txt
-          python3 tools/kmer-bench/compare.py "$BASE" --features "$FEATURES" --save results \
+          # Machines differ between jobs, so one job measures both features.
+          python3 tools/kmer-bench/compare.py "$BASE" --features default simd --save results \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: benchmark-${{ matrix.target.name }}-${{ matrix.features || 'default' }}
+          name: benchmark-${{ matrix.target.name }}
           path: results/

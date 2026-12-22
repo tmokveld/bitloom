@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
-use bitloom::dna::{PackedDna, PackedDnaView};
+use bitloom::dna::{PackedDna, PackedDnaView, Record};
 use bitloom::kmer::{
     DnaKmer, DnaKmerScanner, DnaKmers, Strand, scan_packed, scan_packed_both, scan_packed_canonical,
 };
+use bitloom::spaced::{SpacedScanner, StrandPolicy};
 use std::cmp::Ordering;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-const ROUNDS: usize = SCANS.len();
 const TARGET: Duration = Duration::from_millis(4);
 
 #[derive(Clone, Copy)]
@@ -40,6 +40,47 @@ const SCANS: [(&str, Job); 13] = [
     ("packed-canonical", Packed(packed_canonical)),
     ("packed-both", Packed(packed_both)),
 ];
+
+/// Asymmetric masks of weight 22 and span 31. The first is also timed alone.
+const MASKS: [&str; 4] = [
+    "1101110111011010111011010110111",
+    "1110110101111011101101110101101",
+    "1011101110110101101111011011011",
+    "1111011010110111010111011101101",
+];
+
+// ASCII and packed records share these, and so do one mask and a set, since
+// every further scan takes time to compile.
+const MASK_SCANS: [(&str, fn(Record<'_>, &SpacedScanner) -> u64); 3] = [
+    ("forward", spaced),
+    ("both", spaced_both),
+    ("canonical", spaced_canonical),
+];
+
+fn spaced(record: Record<'_>, scanner: &SpacedScanner) -> u64 {
+    let mut sum = 0u64;
+    scanner.scan(record, |i, mask, code| {
+        sum = sum.wrapping_add(i as u64 ^ mask as u64 ^ code)
+    });
+    sum
+}
+
+fn spaced_both(record: Record<'_>, scanner: &SpacedScanner) -> u64 {
+    let mut sum = 0u64;
+    scanner.scan_both(record, |i, mask, f, r| {
+        let codes = f.unwrap_or(0) ^ r.unwrap_or(0);
+        sum = sum.wrapping_add(i as u64 ^ mask as u64 ^ codes)
+    });
+    sum
+}
+
+fn spaced_canonical(record: Record<'_>, scanner: &SpacedScanner) -> u64 {
+    let mut sum = 0u64;
+    scanner.scan_canonical(record, StrandPolicy::Both, |i, mask, key, strand| {
+        sum = sum.wrapping_add(i as u64 ^ mask as u64 ^ key ^ strand as u64)
+    });
+    sum
+}
 
 fn both_batch(record: &[u8], scanner: &DnaKmerScanner) -> u64 {
     let mut sum = 0u64;
@@ -133,11 +174,9 @@ fn canonical_fold(record: &[u8], k: usize) -> u64 {
         })
 }
 
-// Check complete streams before timing. Read the opposite strand from a
-// separately complemented record, not the packed reverse operation.
-fn validate(record: &[u8], view: PackedDnaView<'_>, scanner: &DnaKmerScanner) -> usize {
-    let k = scanner.k();
-    let opposite: Vec<u8> = record
+/// The other strand, without the packed reverse operation.
+fn complement(record: &[u8]) -> Vec<u8> {
+    record
         .iter()
         .rev()
         .map(|byte| match byte.to_ascii_uppercase() {
@@ -147,7 +186,14 @@ fn validate(record: &[u8], view: PackedDnaView<'_>, scanner: &DnaKmerScanner) ->
             b'T' => b'A',
             _ => b'N',
         })
-        .collect();
+        .collect()
+}
+
+// Check complete streams before timing. Read the opposite strand from a
+// separately complemented record.
+fn validate(record: &[u8], view: PackedDnaView<'_>, scanner: &DnaKmerScanner) -> usize {
+    let k = scanner.k();
+    let opposite = complement(record);
     let mut pairs = Vec::new();
     let mut scan = DnaKmers::new(record, k).unwrap();
     let mut sum = 0u64;
@@ -228,6 +274,91 @@ fn validate(record: &[u8], view: PackedDnaView<'_>, scanner: &DnaKmerScanner) ->
     count
 }
 
+// The same for masks, against one window at a time. Returns the number of
+// hits of each scan.
+fn validate_masks(record: &[u8], packed: Record<'_>, scanner: &SpacedScanner) -> [usize; 3] {
+    let opposite = complement(record);
+    let mut both = Vec::new();
+    for start in 0..record.len() {
+        for (i, mask) in scanner.masks().iter().enumerate() {
+            let Some(window) = record[start..].get(..mask.span()) else {
+                continue;
+            };
+            let end = record.len() - start;
+            let word = |window| mask.encode(window).ok().map(DnaKmer::bits);
+            let pair = (word(window), word(&opposite[end - mask.span()..end]));
+            if pair != (None, None) {
+                both.push((start, i, pair.0, pair.1));
+            }
+        }
+    }
+    let forward: Vec<_> = both
+        .iter()
+        .filter_map(|&(start, i, f, _)| Some((start, i, f?)))
+        .collect();
+    let canonical: Vec<_> = both
+        .iter()
+        .filter_map(|&(start, i, f, r)| {
+            let (f, r) = (f?, r?);
+            let strand = match f.cmp(&r) {
+                Ordering::Less => Strand::Forward,
+                Ordering::Greater => Strand::Reverse,
+                Ordering::Equal => Strand::Palindrome,
+            };
+            Some((start, i, f.min(r), strand))
+        })
+        .collect();
+    for record in [record.into(), packed] {
+        let mut hits = Vec::new();
+        scanner.scan(record, |start, i, code| hits.push((start, i, code)));
+        assert!(hits == forward);
+        let mut hits = Vec::new();
+        scanner.scan_both(record, |start, i, f, r| hits.push((start, i, f, r)));
+        assert!(hits == both);
+        let mut hits = Vec::new();
+        scanner.scan_canonical(record, StrandPolicy::Both, |start, i, key, strand| {
+            hits.push((start, i, key, strand))
+        });
+        assert!(hits == canonical);
+        let sum = |terms: &mut dyn Iterator<Item = u64>| terms.fold(0, u64::wrapping_add);
+        let expected = [
+            sum(&mut forward.iter().map(|h| h.0 as u64 ^ h.1 as u64 ^ h.2)),
+            sum(&mut both
+                .iter()
+                .map(|h| h.0 as u64 ^ h.1 as u64 ^ h.2.unwrap_or(0) ^ h.3.unwrap_or(0))),
+            sum(&mut canonical
+                .iter()
+                .map(|h| h.0 as u64 ^ h.1 as u64 ^ h.2 ^ h.3 as u64)),
+        ];
+        assert_eq!(MASK_SCANS.map(|(_, scan)| scan(record, scanner)), expected);
+    }
+    [forward.len(), both.len(), canonical.len()]
+}
+
+/// Median seconds per pass of each job. `time` takes a job and a number of
+/// passes. The order of the jobs rotates from round to round.
+fn sample<const N: usize>(time: impl Fn(usize, usize) -> Duration) -> [f64; N] {
+    let passes: [usize; N] = std::array::from_fn(|i| {
+        let mut n = 1;
+        while time(i, n) < TARGET {
+            n *= 2;
+        }
+        n
+    });
+    let mut samples = [[Duration::ZERO; N]; N];
+    for (round, row) in samples.iter_mut().enumerate() {
+        for offset in 0..N {
+            let i = (round + offset) % N;
+            row[i] = time(i, passes[i]);
+        }
+    }
+    std::array::from_fn(|i| {
+        let mut times = samples.each_ref().map(|row| row[i]);
+        times.sort_unstable();
+        times[N / 2].as_secs_f64() / passes[i] as f64
+    })
+}
+
 fn measure(name: &str, data: &[u8], record_len: usize, k: usize) {
     let scanner = DnaKmerScanner::new(black_box(k)).unwrap();
     let images: Vec<_> = data.chunks(record_len).map(PackedDna::encode).collect();
@@ -236,10 +367,10 @@ fn measure(name: &str, data: &[u8], record_len: usize, k: usize) {
         .zip(&images)
         .map(|(record, dna)| validate(record, dna.view(), &scanner))
         .sum();
-    let time = |job: Job, passes: usize| {
+    let seconds = sample::<{ SCANS.len() }>(|i, passes| {
         let start = Instant::now();
         for _ in 0..passes {
-            match job {
+            match SCANS[i].1 {
                 Ascii(scan) => {
                     for record in black_box(data).chunks(record_len) {
                         black_box(scan(record, &scanner));
@@ -258,25 +389,8 @@ fn measure(name: &str, data: &[u8], record_len: usize, k: usize) {
             }
         }
         start.elapsed()
-    };
-    let passes = SCANS.map(|(_, scan)| {
-        let mut n = 1;
-        while time(scan, n) < TARGET {
-            n *= 2;
-        }
-        n
     });
-    let mut samples = [[Duration::ZERO; SCANS.len()]; ROUNDS];
-    for (round, row) in samples.iter_mut().enumerate() {
-        for offset in 0..SCANS.len() {
-            let i = (round + offset) % SCANS.len();
-            row[i] = time(SCANS[i].1, passes[i]);
-        }
-    }
-    for (i, (operation, job)) in SCANS.iter().enumerate() {
-        let mut times = samples.each_ref().map(|row| row[i]);
-        times.sort_unstable();
-        let seconds = times[ROUNDS / 2].as_secs_f64() / passes[i] as f64;
+    for ((operation, job), seconds) in SCANS.iter().zip(seconds) {
         let mbases = data.len() as f64 / seconds / 1e6;
         if matches!(job, Build) {
             println!("{name},{k},{operation},{},,{mbases:.1},", data.len());
@@ -286,6 +400,44 @@ fn measure(name: &str, data: &[u8], record_len: usize, k: usize) {
         println!(
             "{name},{k},{operation},{},{windows},{mbases:.1},{mkeys:.1}",
             data.len()
+        );
+    }
+}
+
+fn measure_masks(name: &str, data: &[u8]) {
+    const INPUTS: usize = 2;
+    const SETS: usize = 2;
+    const SCANS: usize = MASK_SCANS.len();
+    let dna = PackedDna::encode(data);
+    let sets = [&MASKS[..1], &MASKS].map(|set| SpacedScanner::new(set).unwrap());
+    let hits = sets
+        .each_ref()
+        .map(|set| validate_masks(data, dna.view().into(), set));
+    let jobs = |i: usize| (i / SCANS / SETS, i / SCANS % SETS, i % SCANS);
+    let seconds = sample::<{ INPUTS * SETS * SCANS }>(|i, passes| {
+        let (input, set, scan) = jobs(i);
+        let start = Instant::now();
+        for _ in 0..passes {
+            let record = match input {
+                0 => black_box(data).into(),
+                _ => black_box(&dna).view().into(),
+            };
+            black_box(MASK_SCANS[scan].1(record, &sets[set]));
+        }
+        start.elapsed()
+    });
+    for (i, seconds) in seconds.into_iter().enumerate() {
+        let (input, set, scan) = jobs(i);
+        println!(
+            "{name},{},{}{}-{},{},{},{:.1},{:.1}",
+            sets[set].masks()[0].weight(),
+            ["", "packed-"][input],
+            ["mask", "masks"][set],
+            MASK_SCANS[scan].0,
+            data.len(),
+            hits[set][scan],
+            data.len() as f64 / seconds / 1e6,
+            hits[set][scan] as f64 / seconds / 1e6,
         );
     }
 }
@@ -306,6 +458,7 @@ fn main() {
         measure("uniform", &data, data.len(), k);
     }
     measure("reads150", &data, 150, 31);
+    measure_masks("uniform", &data);
     for byte in &mut data {
         if draw().is_multiple_of(100) {
             *byte = b'N';
@@ -314,6 +467,7 @@ fn main() {
         }
     }
     measure("mixed-n", &data, data.len(), 31);
+    measure_masks("mixed-n", &data);
     for (i, byte) in data.iter_mut().enumerate() {
         *byte = b"AT"[i % 2];
     }
