@@ -43,8 +43,11 @@ jobs:
       - name: Compare with the previous revision
         shell: bash
         run: |
-          # The first push of a branch has no revision before it.
-          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=HEAD^
+          # The first push of a branch has no revision before it. Any other
+          # base that does not exist is a mistake.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=HEAD^
+          fi
           mkdir -p results
           { rustc -Vv; echo "RUSTFLAGS=$RUSTFLAGS"; lscpu; } > results/machine.txt
           # Machines differ between jobs, so one job measures both features.
