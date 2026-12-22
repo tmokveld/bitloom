@@ -182,6 +182,12 @@ mod nibbles {
         };
         let (high, low) = order(unzip(join(a), join(b)));
         let codes = codes(highs(high, low), lows(high, low));
+        // Mostly there is no break, and the flags take a third of the work.
+        let all = mixed[0] & mixed[1] & mixed[2] & mixed[3];
+        const FLAGS: u128 = u128::from_ne_bytes([0x44; 16]);
+        if u128::from_ne_bytes(all.to_array()) & FLAGS == FLAGS {
+            return (codes, [u64::MAX; 2]);
+        }
         // The flags of two, then four, then eight bases, first base low.
         let join = |(even, odd): (u8x16, u8x16)| splat(0x44).bitselect(even, odd << 1u32);
         let (even, odd) = unzip(join(a), join(b));

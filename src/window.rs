@@ -274,13 +274,16 @@ impl<const PLANES: usize, const STRANDS: usize> Tile<'_, PLANES, STRANDS> {
                         self.load::<F, 16>(strand, phase, 0),
                         self.load::<F, 16>(strand, phase + 1, 0),
                     ];
+                    // `splat` has a loop, which can become a library call.
+                    let pair = |x| wide::u64x2::from_array([x, x]);
                     let codes = if ascending::<F>(strand == 1) {
-                        // `splat` has a loop, which can become a library call.
-                        let keep = u64::MAX >> (64 - 2 * k);
-                        let keep = wide::u64x2::from_array([keep, keep]);
-                        lanes::columns::<false>(planes, row) & keep
+                        lanes::columns::<false>(planes, row) & pair(u64::MAX >> (64 - 2 * k))
+                    } else if k == 32 {
+                        lanes::columns::<true>(planes, row)
                     } else {
-                        lanes::columns::<true>(planes, row) >> (64 - 2 * k as u32)
+                        // Also unknown to the compiler, see [`mask`].
+                        let shift = u64::from(mask.leading_zeros());
+                        lanes::columns::<true>(planes, row) >> pair(shift)
                     };
                     *out = codes.to_array();
                 }

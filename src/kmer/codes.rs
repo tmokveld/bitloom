@@ -277,21 +277,40 @@ fn groups<F: Format, const K: usize, const PLANES: usize, const STRANDS: usize>(
         K,
         #[inline(always)]
         |pos, live, tile| {
+            // A constant for whole tiles, so that a callback can write or
+            // add them without a look at each block.
+            if live == u32::MAX {
+                for g in 0..STARTS / LANES {
+                    visit(group::<F, K, PLANES, STRANDS>(pos, u8::MAX, &tile, mask, g));
+                }
+                return;
+            }
             for g in 0..STARTS / LANES {
                 let live = (live >> (LANES * g)) as u8;
-                if live == 0 {
-                    continue;
+                if live != 0 {
+                    visit(group::<F, K, PLANES, STRANDS>(pos, live, &tile, mask, g));
                 }
-                let start = pos + LANES * g;
-                let codes = [0; LANES];
-                let mut blocks = [Block { start, live, codes }; STRANDS];
-                for (block, codes) in blocks.iter_mut().zip(tile.block::<F>(K, mask, g)) {
-                    block.codes = codes;
-                }
-                visit(blocks);
             }
         },
     );
+}
+
+/// The blocks for group `g` of eight starts in a tile.
+#[inline(always)]
+fn group<F: Format, const K: usize, const PLANES: usize, const STRANDS: usize>(
+    pos: usize,
+    live: u8,
+    tile: &Tile<'_, PLANES, STRANDS>,
+    mask: u64,
+    g: usize,
+) -> [Block; STRANDS] {
+    let start = pos + LANES * g;
+    let codes = [0; LANES];
+    let mut blocks = [Block { start, live, codes }; STRANDS];
+    for (block, codes) in blocks.iter_mut().zip(tile.block::<F>(K, mask, g)) {
+        block.codes = codes;
+    }
+    blocks
 }
 
 /// Four pairs as one array.
