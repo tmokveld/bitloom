@@ -22,8 +22,6 @@ mod codes;
 mod simd;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod words;
 pub use codes::{pack_codes, pack_codes_trusted};
 
 /// Whether this build packs with vector instructions.

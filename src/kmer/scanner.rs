@@ -36,6 +36,7 @@ impl DnaKmerScanner {
     ///
     /// # Errors
     /// Returns [`Error::InvalidLength`] if `k` is outside `1..=32`.
+    #[inline]
     pub fn new(k: usize) -> Result<Self, Error> {
         Ok(Self {
             codes: CodeScanner::new(k)?,
@@ -43,10 +44,12 @@ impl DnaKmerScanner {
     }
 
     /// Length of every word passed to the callback.
+    #[inline]
     pub fn k(&self) -> usize {
         self.codes.k()
     }
 
+    #[inline(always)]
     fn word(&self, bits: u64) -> DnaKmer {
         DnaKmer {
             bits,

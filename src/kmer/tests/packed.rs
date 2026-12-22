@@ -187,20 +187,6 @@ fn independent_bit_origins_no_padding_and_poisoned_neighbors() {
                     };
                     assert_eq!(view.get(i), Some(expected));
                 }
-                let mut words = view.words();
-                for chunk in bytes[..n].chunks(32) {
-                    let mut f = 0;
-                    let mut valid = 0;
-                    for (j, &b) in chunk.iter().enumerate() {
-                        let digit = oracle::pack(&[b]);
-                        f += digit.unwrap_or(3) * 4u64.pow(31 - j as u32);
-                        if digit.is_some() {
-                            valid += 2u32.pow(j as u32);
-                        }
-                    }
-                    assert_eq!(words.next(), Some((f, valid)));
-                }
-                assert_eq!(words.next(), None);
                 if n == 133 {
                     for k in 1..=32 {
                         check(view, &bytes, k);

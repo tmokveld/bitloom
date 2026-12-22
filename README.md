@@ -56,7 +56,9 @@ fn main() -> Result<(), Error> {
 
 Enable `features = ["simd"]` on the dependency to use vector instructions through `wide`. They are selected at compile time (AArch64 NEON, x86 SSE2 and later, or WebAssembly SIMD128). There is no runtime CPU probe. `bitloom::backend()` names the choice. Results do not depend on it. For short-circuiting or resumable processing, prefer `DnaKmers`.
 
-Scans are compiled into each caller, so every call adds roughly a second to an optimized build. If k is a constant, create the scanner from it where you scan: the compiler then drops the code for other lengths and needs fewer instructions per word. `CodeScanner::specialize` does the same for a k that is only known at run time, for several more seconds per call. Neither matters if the callback does real work, such as a table lookup.
+Scans are compiled into each caller, so every call adds roughly a second to an optimized build. If k is a constant, create the scanner from it where you scan: the compiler then drops the code for other lengths and needs fewer instructions per word. `CodeScanner::specialize` does the same for a k that is only known at run time, for several more seconds per call. The gain is largest for small callbacks.
+
+Keep the state of a callback in local variables of the function that scans, and write it back afterwards. Updating it through a `&mut` parameter can keep it in memory and slow a scan down several times.
 
 ### Codes, formats and blocks
 
