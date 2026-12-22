@@ -1,10 +1,17 @@
 # Bitloom
 
+[![CI](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Bitloom is a Rust library for **packed DNA sequences, k-mers and spaced seeds**. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
 
 ## Rust API
 
-With Rust 1.91.1 or newer, add `bitloom = { path = "../bitloom" }` to the dependencies of a neighboring crate. Run `cargo doc --locked --open` here for the full API.
+With Rust 1.91.1 or newer, add Bitloom to the dependencies in `Cargo.toml`. Run `cargo doc --open` in a checkout for the full API.
+
+```toml
+bitloom = { git = "https://github.com/tmokveld/bitloom" }
+```
 
 ```rust
 use bitloom::kmer::{DnaKmer, DnaKmers, Error, Strand};
@@ -54,7 +61,11 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-Enable `features = ["simd"]` on the dependency to use vector instructions through `wide`. They are selected at compile time (AArch64 NEON, x86 SSE2 and later, or WebAssembly SIMD128). There is no runtime CPU probe. `bitloom::backend()` names the choice. Results do not depend on it. For short-circuiting or resumable processing, prefer `DnaKmers`.
+Enable `features = ["simd"]` on the dependency to use vector instructions through `wide`. They are selected at compile time (AArch64 NEON, x86 SSE2 and later, or WebAssembly SIMD128). There is no runtime CPU probe. `bitloom::backend()` names the choice. Results do not depend on it.
+
+**Measure before enabling it on x86-64.** The vector code was tuned on Apple silicon. On AMD Zen 3 and Zen 4, builds with `target-cpu=native` pack about twice as fast without the feature, and scans of blocks and single words are also faster without it. Only spaced masks gain, by 10–20% on records without breaks. On Zen 3 also pass `-C target-feature=-sse4a` with `target-cpu=native`, or packing becomes many times slower.
+
+For short-circuiting or resumable processing, prefer `DnaKmers`.
 
 Scans are compiled into each caller, so every call adds roughly a second to an optimized build. Many scans in one function take longer than the same scans in functions of their own. If k is a constant, create the scanner from it where you scan: the compiler then drops the code for other lengths, and scans of blocks and short records need fewer instructions. `CodeScanner::specialize` does the same for a k that is only known at run time, for several more seconds per call. The gain is largest for small callbacks. Scans that pass single codes are as fast without it on longer records.
 
@@ -160,7 +171,9 @@ cargo test --locked --release --features simd
 cargo +1.91.1 test --locked --features simd
 ```
 
-The [local benchmark](tools/kmer-bench/README.md) has a separate manifest and lockfile. It checks results before timing ASCII scans, construction and direct packed queries on the same records.
+[CI](.github/workflows/ci.yml) runs these on x86-64, ARM64 and WebAssembly.
+
+The [benchmark](tools/kmer-bench/README.md) has a separate manifest and lockfile. It checks results before timing ASCII scans, construction and direct packed queries on the same records.
 
 ```sh
 cargo bench --locked --manifest-path tools/kmer-bench/Cargo.toml --bench kmers

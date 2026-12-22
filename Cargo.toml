@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.91.1"
 license = "MIT"
 description = "Sequence seeding and indexing primitives, starting with packed DNA k-mers"
+repository = "https://github.com/tmokveld/bitloom"
 readme = "README.md"
 include = ["/src/**", "/README.md", "/LICENSE"]
 keywords = ["kmer", "dna", "seeding", "bioinformatics"]
