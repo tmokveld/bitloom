@@ -20,41 +20,66 @@ fn canonical((pos, f, r): Hit) -> (usize, u64, Strand) {
     }
 }
 
-// All six scans against the same ordered hits.
+// All six scans against the same ordered hits. The callbacks stay calls. The
+// scans would otherwise compile them again for every k and start in a tile.
 fn check<F: Format>(record: Record<'_>, want: &[Hit], k: usize) {
     let scanner = CodeScanner::new(k).unwrap().format::<F>();
     let forward: Vec<_> = want.iter().map(|h| (h.0, h.1)).collect();
     let keys: Vec<_> = want.iter().map(|&h| canonical(h)).collect();
 
     let mut got = Vec::new();
-    scanner.scan(record, |i, f| got.push((i, f)));
+    scanner.scan(
+        record,
+        #[inline(never)]
+        |i, f| got.push((i, f)),
+    );
     assert_eq!(got, forward, "scan k={k}");
     let mut got = Vec::new();
-    scanner.scan_both(record, |i, f, r| got.push((i, f, r)));
+    scanner.scan_both(
+        record,
+        #[inline(never)]
+        |i, f, r| got.push((i, f, r)),
+    );
     assert_eq!(got, want, "scan_both k={k}");
     let mut got = Vec::new();
-    scanner.scan_canonical(record, |i, key, strand| got.push((i, key, strand)));
+    scanner.scan_canonical(
+        record,
+        #[inline(never)]
+        |i, key, strand| got.push((i, key, strand)),
+    );
     assert_eq!(got, keys, "scan_canonical k={k}");
 
     let mut got = Vec::new();
     let mut next = 0;
-    scanner.blocks(record, |block| {
-        assert!(block.start() >= next && block.live() != 0);
-        next = block.start() + Block::LANES;
-        got.extend(block.hits());
-        let mut dense = [0; Block::LANES];
-        let n = block.compact(&mut dense);
-        assert!(block.hits().map(|h| h.1).eq(dense[..n].iter().copied()));
-    });
+    scanner.blocks(
+        record,
+        #[inline(never)]
+        |block| {
+            assert!(block.start() >= next && block.live() != 0);
+            next = block.start() + Block::LANES;
+            got.extend(block.hits());
+            let mut dense = [0; Block::LANES];
+            let n = block.compact(&mut dense);
+            assert!(block.hits().map(|h| h.1).eq(dense[..n].iter().copied()));
+        },
+    );
     assert_eq!(got, forward, "blocks k={k}");
     let mut got = Vec::new();
-    scanner.blocks_both(record, |a, b| {
-        assert_eq!((a.start(), a.live()), (b.start(), b.live()));
-        got.extend(a.hits().zip(b.hits()).map(|((i, f), (_, r))| (i, f, r)));
-    });
+    scanner.blocks_both(
+        record,
+        #[inline(never)]
+        |a, b| {
+            assert_eq!((a.start(), a.live()), (b.start(), b.live()));
+            got.extend(a.hits().zip(b.hits()).map(|((i, f), (_, r))| (i, f, r)));
+        },
+    );
     assert_eq!(got, want, "blocks_both k={k}");
     let mut got = Vec::new();
-    scanner.blocks_canonical(record, |block| got.extend(block.hits()));
+    scanner.blocks_canonical(
+        record,
+        #[inline(never)]
+        |block| got.extend(block.hits()),
+    );
     assert!(got.iter().copied().eq(keys.iter().map(|h| (h.0, h.1))));
 }
 
@@ -106,9 +131,11 @@ fn untrusted_bytes_never_panic_as_trusted() {
     let bytes: Vec<u8> = (0..=255).cycle().take(700).collect();
     for k in [1, 21, 32] {
         let mut n = 0;
-        CodeScanner::new(k)
-            .unwrap()
-            .scan(Record::Trusted(&bytes), |_, _| n += 1);
+        CodeScanner::new(k).unwrap().scan(
+            Record::Trusted(&bytes),
+            #[inline(never)]
+            |_, _| n += 1,
+        );
         assert_eq!(n, bytes.len() + 1 - k);
     }
 }

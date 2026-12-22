@@ -1,18 +1,19 @@
 //! Loads of consecutive bases from any kind of record.
-use super::{BYTES, TILES, WORDS, low};
-use crate::dna::{PackedDnaView, Record, pack128};
+use super::{BYTES, TILES, low};
+use crate::dna::{PackedDnaView, Record, pack_rest, pack128};
 use crate::format::AcgtMsb;
 
 /// Bases per load, and the distance between consecutive loads.
-const BASES: usize = 32 * WORDS;
+const BASES: usize = 4 * BYTES;
 const STEP: usize = 32 * TILES;
 
-/// 576 bases in the native packed form, with one flag per base. Positions
-/// past the end of the record have a clear flag and any digit.
+/// 1088 bases in the native packed form, with one flag per base unless the
+/// record is known to be clean. Positions past the end of the record have a
+/// clear flag and any digit.
 #[derive(Clone, Debug)]
 pub(super) struct Bases {
-    bytes: [u8; BYTES],
-    flags: [[u8; 8]; WORDS / 2],
+    pub(super) bytes: [u8; BYTES],
+    flags: [[u8; 8]; BASES / 64],
     /// Position from which the last 64 bases can be reused.
     next: usize,
 }
@@ -20,7 +21,7 @@ pub(super) struct Bases {
 impl Bases {
     pub(super) const EMPTY: Self = Self {
         bytes: [0; BYTES],
-        flags: [[0; 8]; WORDS / 2],
+        flags: [[0; 8]; BASES / 64],
         next: usize::MAX,
     };
 
@@ -33,20 +34,32 @@ impl Bases {
         word >> 32 | u64::from_le_bytes(self.flags[t / 2 + 1]) << 32
     }
 
-    /// The bases from `pos`, at least the first `32 * (tiles + 1)`.
+    /// Whether the bases of the first `tiles` tiles and the windows that
+    /// start there have no break.
+    #[inline(always)]
+    pub(super) fn unbroken(&self, tiles: usize) -> bool {
+        let flags = &self.flags[..=tiles.div_ceil(2)];
+        flags
+            .iter()
+            .fold(true, |all, word| all & (*word == [u8::MAX; 8]))
+    }
+
+    /// Read the bases from `pos`, at least the first `32 * (tiles + 1)`.
+    /// If the record has them as whole bytes, they are returned instead of
+    /// being copied.
     #[inline(always)]
     pub(super) fn load<'a>(
-        &'a mut self,
+        &mut self,
         record: Record<'a>,
         pos: usize,
         tiles: usize,
-    ) -> &'a [u8; BYTES] {
+    ) -> Option<&'a [u8; BYTES]> {
         match record {
             Record::Ascii(text) => self.ascii::<true>(text, pos, tiles),
             Record::Trusted(text) => self.ascii::<false>(text, pos, tiles),
-            Record::Packed(view) => return self.packed(view, pos),
+            Record::Packed(view) => return self.packed(view, pos, tiles),
         }
-        &self.bytes
+        None
     }
 
     // Consecutive loads classify every byte once.
@@ -65,36 +78,42 @@ impl Bases {
             // The last block of a first load overlaps the one before it.
             let at = have.min(BASES - 128);
             let rest = text.get(at..).unwrap_or_default();
-            let mut padded = [0; 128];
-            let (block, live) = if let Some(block) = rest.first_chunk() {
-                (block, 128)
+            let digits = self.bytes[at / 4..].first_chunk_mut().unwrap();
+            let flags = self.flags[at / 64..].first_chunk_mut().unwrap();
+            if let Some(block) = rest.first_chunk() {
+                let packed = pack128::<AcgtMsb, CHECK>(block);
+                *digits = packed.0;
+                if CHECK {
+                    *flags = packed.1.map(u64::to_le_bytes);
+                }
             } else {
-                padded[..rest.len()].copy_from_slice(rest);
-                (&padded, rest.len())
-            };
-            let (digits, [a, b]) = pack128::<AcgtMsb, CHECK>(block);
-            *self.bytes[at / 4..].first_chunk_mut().unwrap() = digits;
-            let flags = &mut self.flags[at / 64..];
-            flags[0] = (a & low(live)).to_le_bytes();
-            flags[1] = (b & low(live.saturating_sub(64))).to_le_bytes();
+                let mut live = [0; 4];
+                let digits = digits.as_chunks_mut().0;
+                pack_rest(rest, text.last_chunk(), |i, word, flags| {
+                    digits[i] = word.to_be_bytes();
+                    live[i] = u64::from(flags);
+                });
+                *flags = [0, 2].map(|i| (live[i] | live[i + 1] << 32).to_le_bytes());
+            }
             have = at + 128;
         }
     }
 
     #[inline(always)]
-    fn packed<'a>(&'a mut self, view: PackedDnaView<'a>, pos: usize) -> &'a [u8; BYTES] {
+    fn packed<'a>(
+        &mut self,
+        view: PackedDnaView<'a>,
+        pos: usize,
+        tiles: usize,
+    ) -> Option<&'a [u8; BYTES]> {
         let (payload, validity, dp, dv) = view.planes();
-        let left = view.len().saturating_sub(pos);
-        if validity.is_empty() {
-            for (i, out) in self.flags.iter_mut().enumerate() {
-                *out = low(left.saturating_sub(64 * i)).to_le_bytes();
-            }
-        } else {
+        let blocks = (tiles / 2 + 2).min(BASES / 64);
+        if !validity.is_empty() {
+            let left = view.len().saturating_sub(pos);
             let bit = dv + pos;
             let bytes = validity.get(bit / 8..).unwrap_or_default();
-            let shift = bit % 8;
-            for (i, out) in self.flags.iter_mut().enumerate() {
-                let word = u128::from_le_bytes(load(bytes, 8 * i)) >> shift;
+            for (i, out) in self.flags[..blocks].iter_mut().enumerate() {
+                let word = u128::from_le_bytes(load(bytes, 8 * i)) >> (bit % 8);
                 *out = (word as u64 & low(left.saturating_sub(64 * i))).to_le_bytes();
             }
         }
@@ -104,13 +123,20 @@ impl Bases {
         if shift == 0
             && let Some(bytes) = bytes.first_chunk()
         {
-            return bytes;
+            return Some(bytes);
         }
-        for (i, out) in self.bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let word = u128::from_be_bytes(load(bytes, 8 * i)) << shift;
-            *out = ((word >> 64) as u64).to_be_bytes();
+        let out = &mut self.bytes.as_chunks_mut::<16>().0[..blocks];
+        for (i, out) in out.iter_mut().enumerate() {
+            let word = load(bytes, 16 * i);
+            *out = if shift == 0 {
+                word
+            } else {
+                let next = bytes.get(16 * i + 16).copied().unwrap_or(0);
+                let word = u128::from_be_bytes(word) << shift;
+                (word | u128::from(next >> (8 - shift))).to_be_bytes()
+            };
         }
-        &self.bytes
+        None
     }
 }
 
@@ -158,8 +184,6 @@ fn load<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
         return *full;
     }
     let mut out = [0; N];
-    for (out, byte) in out.iter_mut().zip(rest) {
-        *out = *byte;
-    }
+    out[..rest.len()].copy_from_slice(rest);
     out
 }

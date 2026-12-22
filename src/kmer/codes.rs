@@ -2,8 +2,39 @@ use super::{Error, Strand, checked_k, choose};
 use crate::block::Block;
 use crate::dna::Record;
 use crate::format::{AcgtMsb, Format};
-use crate::window::{LANES, Pair, STARTS, Tile, tiles};
+use crate::window::{BLOCK_PLANES, LANES, Pair, STARTS, Tile, mask, tiles};
 use core::marker::PhantomData;
+
+/// Call a function with k as a constant, together with the number of copies
+/// of the bases that its windows need, see [`crate::window`]. For 30 and 31
+/// bases that is `$wide`. Most targets then take a code from its load in a
+/// single instruction.
+macro_rules! with_k {
+    ($k:expr, $wide:ident, $scan:ident::<$format:ident, $strands:tt> $args:tt) => {
+        with_k!(@ $k, $scan, $format, $strands, $args,
+            (1, 1) (2, 1) (3, 1) (4, 1) (5, 1) (6, 1) (7, 1) (8, 1) (9, 1) (10, 1) (11, 1)
+            (12, 1) (13, 1) (14, 1) (15, 1) (16, 1) (17, 1) (18, 1) (19, 1) (20, 1) (21, 1)
+            (22, 1) (23, 1) (24, 1) (25, 1) (26, 1) (27, 1) (28, 1) (29, 1) (30, $wide)
+            (31, $wide) (32, 4))
+    };
+    (@ $k:expr, $scan:ident, $format:ident, $strands:tt, $args:tt,
+        $(($n:literal, $planes:tt))*) => {
+        match $k {
+            $($n => $scan::<$format, $n, $planes, $strands> $args,)*
+            _ => unreachable!("k was checked"),
+        }
+    };
+}
+
+/// Copies of the bases for single windows of 30 or 31 bases.
+const PLANES: usize = 2;
+
+// The scans are always inlined. They have a loop for every k and would
+// otherwise be too large for that, which leaves what a callback captures in
+// memory. Each callback has its own type and so its own copy in any case.
+//
+// Debug builds call the functions per k instead. Without optimization, the
+// frame of the caller would hold the buffers of all of them at once.
 
 /// Whole-record k-mer scans that emit bare codes in any [`Format`], one at
 /// a time or eight starts at once.
@@ -59,48 +90,54 @@ impl<F: Format> CodeScanner<F> {
 
     /// Visit `(start, code)` for every window without a break, in
     /// increasing order.
-    #[inline]
+    #[inline(always)]
     pub fn scan<'a>(&self, record: impl Into<Record<'a>>, mut visit: impl FnMut(usize, u64)) {
-        let pad = self.pad();
-        self.words::<1>(
-            record.into(),
-            #[inline(always)]
-            |pos, f, _| visit(pos, f >> pad),
+        let record = record.into();
+        with_k!(
+            self.k,
+            PLANES,
+            words::<F, 1>(
+                record,
+                #[inline(always)]
+                |start, [code]| visit(start, code)
+            )
         );
     }
 
     /// Visit `(start, forward, reverse_complement)` for the same windows.
-    #[inline]
+    #[inline(always)]
     pub fn scan_both<'a>(
         &self,
         record: impl Into<Record<'a>>,
         mut visit: impl FnMut(usize, u64, u64),
     ) {
-        let pad = self.pad();
-        self.words::<2>(
-            record.into(),
-            #[inline(always)]
-            |pos, f, r| visit(pos, f >> pad, r >> pad),
+        let record = record.into();
+        with_k!(
+            self.k,
+            PLANES,
+            words::<F, 2>(
+                record,
+                #[inline(always)]
+                |start, [f, r]| visit(start, f, r)
+            )
         );
     }
 
     /// Visit `(start, code, strand)` with the smaller of the two codes.
     /// The choice compares codes of format `F`. Only [`AcgtMsb`] makes it
     /// lexicographic. Every format is consistent across strands.
-    #[inline]
+    #[inline(always)]
     pub fn scan_canonical<'a>(
         &self,
         record: impl Into<Record<'a>>,
         mut visit: impl FnMut(usize, u64, Strand),
     ) {
-        let pad = self.pad();
-        self.words::<2>(
-            record.into(),
+        self.scan_both(
+            record,
             #[inline(always)]
-            |pos, f, r| {
-                // Bits below the window can only decide between equal codes.
-                let code = f.min(r) >> pad;
-                visit(pos, code, choose(f >> pad, r >> pad).1);
+            |start, forward, reverse| {
+                let (code, strand) = choose(forward, reverse);
+                visit(start, code, strand);
             },
         );
     }
@@ -116,118 +153,145 @@ impl<F: Format> CodeScanner<F> {
     /// assert_eq!(hits[..2], [(0, 0b00_01), (3, 0b10_11)]);
     /// # Ok::<(), bitloom::kmer::Error>(())
     /// ```
-    #[inline]
+    #[inline(always)]
     pub fn blocks<'a>(&self, record: impl Into<Record<'a>>, mut visit: impl FnMut(&Block)) {
-        let pad = self.pad();
-        self.groups::<1>(
-            record.into(),
-            #[inline(always)]
-            |start, live, f, _, first| {
-                let codes = gather(|i| f.pair(first + i).shr(pad));
-                visit(&Block { start, live, codes });
-            },
+        let record = record.into();
+        with_k!(
+            self.k,
+            BLOCK_PLANES,
+            groups::<F, 1>(
+                record,
+                #[inline(always)]
+                |[block]| visit(&block)
+            )
         );
     }
 
     /// Visit `(forward, reverse_complement)` blocks for the same starts.
     /// Both have the same live lanes.
-    #[inline]
+    #[inline(always)]
     pub fn blocks_both<'a>(
         &self,
         record: impl Into<Record<'a>>,
         mut visit: impl FnMut(&Block, &Block),
     ) {
-        let pad = self.pad();
-        self.groups::<2>(
-            record.into(),
-            #[inline(always)]
-            |start, live, f, r, first| {
-                let codes = gather(|i| f.pair(first + i).shr(pad));
-                let forward = Block { start, live, codes };
-                let codes = gather(|i| r.pair(first + i).shr(pad));
-                visit(&forward, &Block { start, live, codes });
-            },
+        let record = record.into();
+        with_k!(
+            self.k,
+            BLOCK_PLANES,
+            groups::<F, 2>(
+                record,
+                #[inline(always)]
+                |[f, r]| visit(&f, &r)
+            )
         );
     }
 
     /// Visit blocks of canonical codes, see [`Self::scan_canonical`].
-    #[inline]
+    #[inline(always)]
     pub fn blocks_canonical<'a>(
         &self,
         record: impl Into<Record<'a>>,
         mut visit: impl FnMut(&Block),
     ) {
-        let pad = self.pad();
-        self.groups::<2>(
-            record.into(),
-            #[inline(always)]
-            |start, live, f, r, first| {
-                let codes = gather(|i| f.pair(first + i).min(r.pair(first + i)).shr(pad));
-                visit(&Block { start, live, codes });
-            },
-        );
-    }
-
-    /// Unused low bits of a window that ends at the top of its word.
-    #[inline(always)]
-    fn pad(&self) -> u32 {
-        64 - 2 * u32::from(self.k)
-    }
-
-    // Each live start with its windows, not yet moved to the low bits.
-    #[inline(always)]
-    fn words<const STRANDS: usize>(
-        &self,
-        record: Record<'_>,
-        mut visit: impl FnMut(usize, u64, u64),
-    ) {
-        tiles::<F, STRANDS>(
+        self.blocks_both(
             record,
-            self.k(),
             #[inline(always)]
-            |pos, mut live, f, r| {
-                if live == u32::MAX {
-                    // Two short loops, so that each step of the inner one
-                    // has its own plane even if the outer one is a loop.
-                    for row in 0..STARTS / 4 {
-                        for phase in 0..4 {
-                            let start = pos + 4 * row + phase;
-                            visit(start, f.word(row, phase), r.word(row, phase));
-                        }
-                    }
-                    return;
-                }
-                while live != 0 {
-                    let j = live.trailing_zeros() as usize;
-                    let (row, phase) = (j / 4, j % 4);
-                    visit(pos + j, f.word(row, phase), r.word(row, phase));
-                    live &= live - 1;
-                }
+            |forward, reverse| {
+                let codes = gather(|i| {
+                    Pair::read(&forward.codes, 2 * i).min(Pair::read(&reverse.codes, 2 * i))
+                });
+                visit(&Block { codes, ..*forward });
             },
         );
     }
+}
 
-    // Eight starts with a hit, as the first of four pairs in their tiles.
-    #[inline(always)]
-    fn groups<const STRANDS: usize>(
-        &self,
-        record: Record<'_>,
-        mut visit: impl FnMut(usize, u8, Tile<'_>, Tile<'_>, usize),
-    ) {
-        tiles::<F, STRANDS>(
-            record,
-            self.k(),
-            #[inline(always)]
-            |pos, live, f, r| {
-                for g in 0..STARTS / LANES {
-                    let live = (live >> (LANES * g)) as u8;
-                    if live != 0 {
-                        visit(pos + LANES * g, live, f, r, LANES / 2 * g);
-                    }
+/// Visit every start with a hit and its codes on each strand.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn words<F: Format, const K: usize, const PLANES: usize, const STRANDS: usize>(
+    record: Record<'_>,
+    mut visit: impl FnMut(usize, [u64; STRANDS]),
+) {
+    let mask = mask(K);
+    tiles::<F, PLANES, STRANDS>(
+        record,
+        K,
+        #[inline(always)]
+        |pos, mut live, tile| {
+            if live == u32::MAX {
+                let mut next = [0; STRANDS];
+                // One by one, since compilers do not reliably unroll a loop
+                // of this size. Each row then has constant offsets.
+                row::<F, K, PLANES, STRANDS, 0>(pos, &tile, mask, &mut next, &mut visit);
+                row::<F, K, PLANES, STRANDS, 1>(pos, &tile, mask, &mut next, &mut visit);
+                row::<F, K, PLANES, STRANDS, 2>(pos, &tile, mask, &mut next, &mut visit);
+                row::<F, K, PLANES, STRANDS, 3>(pos, &tile, mask, &mut next, &mut visit);
+                row::<F, K, PLANES, STRANDS, 4>(pos, &tile, mask, &mut next, &mut visit);
+                row::<F, K, PLANES, STRANDS, 5>(pos, &tile, mask, &mut next, &mut visit);
+                row::<F, K, PLANES, STRANDS, 6>(pos, &tile, mask, &mut next, &mut visit);
+                row::<F, K, PLANES, STRANDS, 7>(pos, &tile, mask, &mut next, &mut visit);
+                return;
+            }
+            while live != 0 {
+                // Neighbors with a hit.
+                let first = live.trailing_zeros();
+                let end = first + (live >> first).trailing_ones();
+                for j in first as usize..end as usize {
+                    visit(pos + j, tile.code::<F>(K, mask, j / 4, j % 4));
                 }
-            },
-        );
-    }
+                live &= u32::MAX.unbounded_shl(end);
+            }
+        },
+    );
+}
+
+/// Visit the four starts of a row, all with a hit.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn row<F: Format, const K: usize, const PLANES: usize, const STRANDS: usize, const ROW: usize>(
+    pos: usize,
+    tile: &Tile<'_, PLANES, STRANDS>,
+    mask: u64,
+    next: &mut [u64; STRANDS],
+    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+) {
+    // All codes before the first call. It may store them, for all the
+    // compiler knows into the bases.
+    let codes = tile.row::<F>(K, mask, ROW, next);
+    let start = pos + 4 * ROW;
+    visit(start, codes[0]);
+    visit(start + 1, codes[1]);
+    visit(start + 2, codes[2]);
+    visit(start + 3, codes[3]);
+}
+
+/// Visit every eight starts with a hit as a block for each strand.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn groups<F: Format, const K: usize, const PLANES: usize, const STRANDS: usize>(
+    record: Record<'_>,
+    mut visit: impl FnMut([Block; STRANDS]),
+) {
+    let mask = mask(K);
+    tiles::<F, PLANES, STRANDS>(
+        record,
+        K,
+        #[inline(always)]
+        |pos, live, tile| {
+            for g in 0..STARTS / LANES {
+                let live = (live >> (LANES * g)) as u8;
+                if live == 0 {
+                    continue;
+                }
+                let start = pos + LANES * g;
+                let codes = [0; LANES];
+                let mut blocks = [Block { start, live, codes }; STRANDS];
+                for (block, codes) in blocks.iter_mut().zip(tile.block::<F>(K, mask, g)) {
+                    block.codes = codes;
+                }
+                visit(blocks);
+            }
+        },
+    );
 }
 
 /// Four pairs as one array.

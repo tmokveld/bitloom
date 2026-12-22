@@ -112,23 +112,22 @@ fn pack_tail(tail: &[u8], last: Option<&[u8; 32]>) -> (u64, u32) {
     pack(&padded)
 }
 
-/// Pack 1 to 64 bases, first base high.
+/// Pack up to 128 bases, 32 at a time. Visits each word with its index and
+/// flags. `last` holds the last 32 bases of a record that has as many.
 #[inline(always)]
-pub(crate) fn pack_short(text: &[u8]) -> (u128, u64) {
-    let Some((head, rest)) = text.split_first_chunk() else {
-        let (digits, flags) = pack_tail(text, None);
-        return (u128::from(digits) << 64, flags.into());
-    };
-    let (digits, flags) = pack(head);
-    let (more, live) = if rest.is_empty() {
-        (0, 0)
-    } else {
-        pack_tail(rest, text.last_chunk())
-    };
-    (
-        u128::from(digits) << 64 | u128::from(more),
-        u64::from(flags) | u64::from(live) << 32,
-    )
+pub(crate) fn pack_rest(
+    rest: &[u8],
+    last: Option<&[u8; 32]>,
+    mut visit: impl FnMut(usize, u64, u32),
+) {
+    let (blocks, tail) = rest.as_chunks();
+    for i in 0..blocks.len() + usize::from(!tail.is_empty()) {
+        let (digits, flags) = match blocks.get(i) {
+            Some(block) => pack(block),
+            None => pack_tail(tail, last),
+        };
+        visit(i, digits, flags);
+    }
 }
 
 /// Owned DNA in sequence order. The payload uses `ceil(len/4)` bytes,

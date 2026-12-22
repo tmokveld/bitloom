@@ -4,28 +4,36 @@ use super::{DnaKmerScanner, Ordering, Strand, oracle};
 // Determine the orientation from byte spellings, not packed arithmetic.
 fn check(scanner: &mut DnaKmerScanner, record: &[u8], k: usize) {
     let mut forward = oracle::windows(record, k);
-    scanner.scan(record, |pos, word| {
-        assert_eq!(word.k(), k);
-        assert_eq!(forward.next(), Some((pos, word.bits())), "forward k={k}");
-    });
+    scanner.scan(
+        record,
+        #[inline(never)]
+        |pos, word| {
+            assert_eq!(word.k(), k);
+            assert_eq!(forward.next(), Some((pos, word.bits())), "forward k={k}");
+        },
+    );
     assert_eq!(forward.next(), None);
 
     let upper = record.to_ascii_uppercase();
     let mut expected = oracle::windows(record, k);
-    scanner.scan_canonical(record, |pos, key, strand| {
-        let (start, bits) = expected.next().expect("unexpected canonical hit");
-        let bases = &upper[start..start + k];
-        let reverse = oracle::reverse_complement(bases);
-        let (want, direction) = match bases.cmp(&reverse) {
-            Ordering::Less => (bits, Strand::Forward),
-            Ordering::Greater => (oracle::pack(&reverse).unwrap(), Strand::Reverse),
-            Ordering::Equal => (bits, Strand::Palindrome),
-        };
-        assert_eq!(
-            (pos, key.k(), key.bits(), strand),
-            (start, k, want, direction)
-        );
-    });
+    scanner.scan_canonical(
+        record,
+        #[inline(never)]
+        |pos, key, strand| {
+            let (start, bits) = expected.next().expect("unexpected canonical hit");
+            let bases = &upper[start..start + k];
+            let reverse = oracle::reverse_complement(bases);
+            let (want, direction) = match bases.cmp(&reverse) {
+                Ordering::Less => (bits, Strand::Forward),
+                Ordering::Greater => (oracle::pack(&reverse).unwrap(), Strand::Reverse),
+                Ordering::Equal => (bits, Strand::Palindrome),
+            };
+            assert_eq!(
+                (pos, key.k(), key.bits(), strand),
+                (start, k, want, direction)
+            );
+        },
+    );
     assert_eq!(expected.next(), None);
 }
 
