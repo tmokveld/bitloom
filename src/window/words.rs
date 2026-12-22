@@ -83,7 +83,11 @@ fn row<F: Format>(words: [u64; 4], k: usize, masks: Masks, r: usize, reverse: bo
         } else {
             masks.rest
         };
-        codes[p] = words[p] >> (2 * below) & mask;
+        codes[p] = words[p] >> (2 * below);
+        // Compilers can miss that the mask of 32 bases has no effect.
+        if k < 32 {
+            codes[p] &= mask;
+        }
         p += 1;
     }
     codes
@@ -149,7 +153,7 @@ impl Masks {
     fn new<const STRANDS: usize>(k: usize, top: [bool; 2], rest: bool) -> Self {
         let mask = u64::MAX >> (64 - 2 * k);
         let hide = |hide| {
-            if hide && k < 32 && !(STRANDS == 1 && cfg!(target_arch = "x86_64")) {
+            if hide && !(STRANDS == 1 && cfg!(target_arch = "x86_64")) {
                 core::hint::black_box(mask)
             } else {
                 mask
