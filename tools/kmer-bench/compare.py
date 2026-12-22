@@ -85,7 +85,9 @@ def main():
     shutil.rmtree(old, ignore_errors=True)
     old.mkdir(parents=True)
     archive = subprocess.run(["git", "-C", ROOT, "archive", base], check=True, stdout=subprocess.PIPE)
-    subprocess.run(["tar", "-x", "-C", old], input=archive.stdout, check=True)
+    # With the current time instead of that of the commit. Cargo would take an
+    # older base than the last one for unchanged, and not build it.
+    subprocess.run(["tar", "-x", "-m", "-C", old], input=archive.stdout, check=True)
     shutil.copy(BENCH / "bench.rs", old / "tools" / "kmer-bench" / "bench.rs")
 
     sources = {"old": old / "tools" / "kmer-bench", "new": BENCH}
