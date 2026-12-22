@@ -273,11 +273,23 @@ impl<F: Format> SpacedScanner<F> {
                         }
                         return;
                     }
-                    let mut any = live.iter().fold(0, |any, live| any | live);
-                    while any != 0 {
-                        let j = any.trailing_zeros() as usize;
-                        visit(pos + j, 0, at(j), live.map(|live| live >> j & 1 != 0));
-                        any &= any - 1;
+                    // Around a break most groups of eight still have all hits.
+                    let live = live.map(u128::to_le_bytes);
+                    for g in 0..STARTS / 8 {
+                        let live = live.map(|live| live[g]);
+                        if live == [u8::MAX; STRANDS] {
+                            for j in 8 * g..8 * g + 8 {
+                                visit(pos + j, 0, at(j), [true; STRANDS]);
+                            }
+                            continue;
+                        }
+                        let mut any = live.iter().fold(0, |any, live| any | live);
+                        while any != 0 {
+                            let i = any.trailing_zeros() as usize;
+                            let live = live.map(|live| live >> i & 1 != 0);
+                            visit(pos + 8 * g + i, 0, at(8 * g + i), live);
+                            any &= any - 1;
+                        }
                     }
                 },
             );
@@ -300,7 +312,21 @@ impl<F: Format> SpacedScanner<F> {
                 for j in 0..STARTS {
                     let at = |mask: usize| codes[mask].each_ref().map(|codes| codes[j]);
                     if all[j / 64] >> (j % 64) & 1 != 0 {
-                        for mask in 0..codes.len() {
+                        // Four masks with a fixed distance between their codes take
+                        // fewer instructions. Only x86-64 gains from it.
+                        let fours = if cfg!(target_arch = "x86_64") {
+                            codes.as_chunks::<4>().0
+                        } else {
+                            &[]
+                        };
+                        for (i, four) in fours.iter().enumerate() {
+                            let at = |mask: usize| four[mask].each_ref().map(|codes| codes[j]);
+                            visit(pos + j, 4 * i, at(0), [true; STRANDS]);
+                            visit(pos + j, 4 * i + 1, at(1), [true; STRANDS]);
+                            visit(pos + j, 4 * i + 2, at(2), [true; STRANDS]);
+                            visit(pos + j, 4 * i + 3, at(3), [true; STRANDS]);
+                        }
+                        for mask in 4 * fours.len()..codes.len() {
                             visit(pos + j, mask, at(mask), [true; STRANDS]);
                         }
                         continue;
