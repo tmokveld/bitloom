@@ -206,7 +206,7 @@ impl<'a, const STRANDS: usize> Grams<'a, STRANDS> {
 
     /// Move on by `step` batches to `pos`, keeping what is known about the
     /// rest, or begin a record if `pos` is zero.
-    pub(super) fn fill<F: Format>(&mut self, record: Record<'_>, pos: usize, step: usize) {
+    pub(super) fn fill<F: Format>(&mut self, record: &Record<'_>, pos: usize, step: usize) {
         let mut from = 0;
         if pos != 0 {
             for strand in &mut self.strands {
@@ -223,7 +223,7 @@ impl<'a, const STRANDS: usize> Grams<'a, STRANDS> {
             }
             // One more byte in front, for the words across the seam.
             let mut bytes = [self.last; STARTS / 4 + 1];
-            let (digits, flags) = block(record, at);
+            let (digits, flags) = block(*record, at);
             bytes[1..].copy_from_slice(&digits);
             self.last = digits[STARTS / 4 - 1];
             self.flags[i] = flags;

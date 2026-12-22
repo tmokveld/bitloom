@@ -230,13 +230,14 @@ impl<F: Format> SpacedScanner<F> {
         record: Record<'_>,
         mut visit: impl FnMut(usize, usize, [u8; STRANDS], [&[u64; LANES]; STRANDS]),
     ) {
+        let own = record; // See `crate::window::tiles`.
         let mut codes = [[0; STARTS]; STRANDS];
         self.batches::<STRANDS>(
             record,
             #[inline(always)]
             |pos, windows| {
                 for mask in 0..self.masks.len() {
-                    let live = self.codes(mask, record, pos, windows, &mut codes);
+                    let live = self.codes(mask, &own, pos, windows, &mut codes);
                     for g in 0..STARTS / LANES {
                         let live = live.map(|live| (live >> (LANES * g)) as u8);
                         if live != [0; STRANDS] {
@@ -256,6 +257,7 @@ impl<F: Format> SpacedScanner<F> {
         record: Record<'_>,
         mut visit: impl FnMut(usize, usize, [u64; STRANDS], [bool; STRANDS]),
     ) {
+        let own = record; // See `crate::window::tiles`.
         let masks = self.masks.len();
         if masks == 1 {
             let mut codes = [[0; STARTS]; STRANDS];
@@ -263,7 +265,7 @@ impl<F: Format> SpacedScanner<F> {
                 record,
                 #[inline(always)]
                 |pos, windows| {
-                    let live = self.codes(0, record, pos, windows, &mut codes);
+                    let live = self.codes(0, &own, pos, windows, &mut codes);
                     let at = |j: usize| codes.each_ref().map(|codes| codes[j]);
                     if live == [u128::MAX; STRANDS] {
                         for j in 0..STARTS {
@@ -288,7 +290,7 @@ impl<F: Format> SpacedScanner<F> {
             |pos, windows| {
                 let (mut all, mut any) = (u128::MAX, 0);
                 for (mask, (codes, live)) in codes.iter_mut().zip(&mut live).enumerate() {
-                    *live = self.codes(mask, record, pos, windows, codes);
+                    *live = self.codes(mask, &own, pos, windows, codes);
                     all = live.iter().fold(all, |all, live| all & live);
                     any = live.iter().fold(any, |any, live| any | live);
                 }
@@ -330,7 +332,7 @@ impl<F: Format> SpacedScanner<F> {
     fn codes<const STRANDS: usize>(
         &self,
         mask: usize,
-        record: Record<'_>,
+        record: &Record<'_>,
         pos: usize,
         windows: &mut Windows<'_, STRANDS>,
         out: &mut Batch<STRANDS>,
@@ -374,6 +376,7 @@ impl<F: Format> SpacedScanner<F> {
         if count == 0 {
             return;
         }
+        let own = record; // See `crate::window::tiles`.
         // A buffer for wide masks moves on by their span, so that the cost
         // of moving it does not depend on the span.
         let step = STEP.max(self.longest).div_ceil(STARTS).min(count);
@@ -395,7 +398,7 @@ impl<F: Format> SpacedScanner<F> {
         let mut planes = [[0; STARTS]; 8];
         for i in 0..count {
             if i.is_multiple_of(step) {
-                grams.fill::<F>(record, STARTS * i, step);
+                grams.fill::<F>(&own, STARTS * i, step);
             }
             let mut windows = Windows {
                 grams: &grams,

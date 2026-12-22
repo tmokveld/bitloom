@@ -88,13 +88,13 @@ impl<const PLANES: usize, const STRANDS: usize> Chunk<PLANES, STRANDS> {
     #[inline(never)]
     fn fill<'a, F: Format>(
         &mut self,
-        record: Record<'a>,
+        record: &Record<'a>,
         pos: usize,
         k: usize,
         tiles: usize,
     ) -> Option<&'a [u8; BYTES]> {
         let tiles = tiles.min(TILES);
-        let shared = self.bases.load(record, pos, tiles);
+        let shared = self.bases.load(*record, pos, tiles);
         let bytes = shared.unwrap_or(&self.bases.bytes);
         // Bytes that the windows of these tiles reach.
         let used = 8 * (tiles + 1);
@@ -361,17 +361,21 @@ pub(crate) fn tiles<F: Format, const PLANES: usize, const STRANDS: usize>(
     let clean = record.is_clean();
     let whole = if clean { starts / STARTS } else { 0 };
     let width = Width::new(k, 4 / PLANES, split);
+    // A call that is not inlined gets a pointer to the record. Into the
+    // arguments of the caller, it would keep all of them in memory, and with
+    // them the state of a callback that they refer to.
+    let own = record;
     let mut chunk = Chunk::<PLANES, STRANDS>::EMPTY;
     let mut shared = None;
     for i in 0..whole {
         if i.is_multiple_of(TILES) {
-            shared = chunk.fill::<F>(record, STARTS * i, k, count - i);
+            shared = chunk.fill::<F>(&own, STARTS * i, k, count - i);
         }
         visit(STARTS * i, u32::MAX, chunk.tile(shared, width, i));
     }
     for i in whole..count {
         if i.is_multiple_of(TILES) {
-            shared = chunk.fill::<F>(record, STARTS * i, k, count - i);
+            shared = chunk.fill::<F>(&own, STARTS * i, k, count - i);
         }
         let live = if clean {
             low(starts - STARTS * i) as u32
