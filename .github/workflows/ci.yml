@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features simd -- -D warnings
+      - run: cargo doc --locked --no-deps --features simd
+      - run: cargo package --locked
+      - name: Check the benchmark
+        run: |
+          cargo fmt --manifest-path tools/kmer-bench/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path tools/kmer-bench/Cargo.toml --all-targets -- -D warnings
+          python3 -m py_compile tools/kmer-bench/compare.py
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { name: x86-64, runner: ubuntu-24.04, flags: '' }
+          - { name: x86-64-v3, runner: ubuntu-24.04, flags: -C target-cpu=x86-64-v3 }
+          - { name: arm64-linux, runner: ubuntu-24.04-arm, flags: '' }
+          - { name: arm64-macos, runner: macos-15, flags: '' }
+        features: ['', simd]
+    name: test (${{ matrix.target.name }}, ${{ matrix.features || 'default' }})
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: ${{ matrix.target.flags }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --features "${{ matrix.features }}"
+      - run: cargo test --locked --release --features "${{ matrix.features }}"
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: cargo +1.91.1 test --locked
+      - run: cargo +1.91.1 test --locked --features simd
+      - run: cargo +1.91.1 check --locked --manifest-path tools/kmer-bench/Cargo.toml --all-targets
+
+  wasm:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: portable, features: '', flags: '' }
+          - { name: simd128, features: simd, flags: -C target-feature=+simd128 }
+    name: wasm (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings tools/wasi.mjs
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: rustup target add wasm32-wasip1
+      - run: cargo test --locked --release --lib --target wasm32-wasip1 --features "${{ matrix.features }}"

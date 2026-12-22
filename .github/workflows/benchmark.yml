@@ -1,0 +1,56 @@
+name: Benchmark
+
+# Compare a revision with the one before it on the same machine. The report
+# is in the job summary. It never fails a build: shared runners are noisy.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Revision to compare with
+        default: HEAD^
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  revisions:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { name: x86-64-v3, runner: ubuntu-24.04, flags: -C target-cpu=x86-64-v3 }
+          - { name: arm64-linux, runner: ubuntu-24.04-arm, flags: '' }
+        features: ['', simd]
+    name: revisions (${{ matrix.target.name }}, ${{ matrix.features || 'default' }})
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: ${{ matrix.target.flags }}
+      FEATURES: ${{ matrix.features }}
+      BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare with the previous revision
+        shell: bash
+        run: |
+          # The first push of a branch has no revision before it.
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=HEAD^
+          mkdir -p results
+          { rustc -Vv; echo "RUSTFLAGS=$RUSTFLAGS"; lscpu; } > results/machine.txt
+          python3 tools/kmer-bench/compare.py "$BASE" --features "$FEATURES" --save results \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: benchmark-${{ matrix.target.name }}-${{ matrix.features || 'default' }}
+          path: results/

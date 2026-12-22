@@ -1,4 +1,4 @@
-# Local DNA k-mer throughput
+# DNA k-mer throughput
 
 Run from the repository root with an idle machine. The harness uses only the standard library and the local Bitloom crate. It has its own manifest, target directory and lockfile.
 
@@ -13,7 +13,13 @@ cargo bench --locked --manifest-path "$bench" --bench kmers > target/kmers.csv
 cargo bench --locked --manifest-path "$bench" --features simd --bench kmers > target/kmers-simd.csv
 ```
 
-Record the revision, CPU, compiler and `RUSTFLAGS` with the CSV. The bench profile uses thin LTO and one codegen unit. Compare runs using the same flags and hardware, preferably alternating binaries across several launches.
+Record the revision, CPU, compiler and `RUSTFLAGS` with the CSV. The bench profile uses thin LTO and one codegen unit. Compare runs using the same flags and hardware, preferably alternating binaries across several launches. `compare.py` does that for this checkout and another revision, and reports the cases that changed by more than 10% in every lap:
+
+```sh
+python3 tools/kmer-bench/compare.py main --features simd
+```
+
+The [benchmark workflow](../../.github/workflows/benchmark.yml) runs it for each push to main and each pull request. Spaced masks are not timed yet.
 
 ## What is timed
 
