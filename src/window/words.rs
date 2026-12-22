@@ -484,6 +484,14 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
     } else {
         0
     };
+    // Compilers for x86-64 make other loops of a sum with zero.
+    let at = |i: usize| {
+        if cfg!(target_arch = "aarch64") {
+            origin + STARTS * i
+        } else {
+            STARTS * i
+        }
+    };
     if record.is_clean() {
         // One loop over all tiles, in which compilers can tell how far a
         // write index of the callback moves.
@@ -492,7 +500,7 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
                 shared = chunk.fill::<F>(&own, STARTS * i, k, tiles - i);
             }
             let tile = chunk.tile_bytes::<F>(shared, i);
-            full::<F, PLANES, STRANDS>(tile, origin + STARTS * i, k, masks, visit);
+            full::<F, PLANES, STRANDS>(tile, at(i), k, masks, visit);
         }
         return;
     }
@@ -502,11 +510,10 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
         }
         let live = chunk.live[i % TILES];
         let tile = chunk.tile_bytes::<F>(shared, i);
-        let pos = origin + STARTS * i;
         if live == u32::MAX {
-            full::<F, PLANES, STRANDS>(tile, pos, k, masks, visit);
+            full::<F, PLANES, STRANDS>(tile, at(i), k, masks, visit);
         } else if live != 0 {
-            part::<F, PLANES, STRANDS>(tile, live, pos, k, masks, visit);
+            part::<F, PLANES, STRANDS>(tile, live, at(i), k, masks, visit);
         }
     }
 }
