@@ -1,0 +1,403 @@
+//! One window at a time, for callbacks that take single codes.
+//!
+//! A row is the four starts of one byte. The eight bytes from there hold the
+//! windows of all four for up to 29 bases. Wider ones need more: the buffer
+//! has further copies of the bases, and without a buffer the word one byte
+//! later has the rest. Rows without a break have a loop for each k: with
+//! constant shifts, most codes are a single instruction.
+
+use super::short::eight;
+use super::{BYTES, Chunk, STARTS, TILES, ascending, native};
+use crate::dna::Record;
+use crate::format::Format;
+
+/// Bytes `r..r + 8` of a tile with the bases of one strand in order.
+#[inline(always)]
+fn word<F: Format>(tile: &[u8], r: usize, reverse: bool) -> u64 {
+    let bytes = *tile[r..].first_chunk().unwrap();
+    if ascending::<F>(reverse) {
+        u64::from_le_bytes(bytes)
+    } else {
+        u64::from_be_bytes(bytes)
+    }
+}
+
+/// The 32 bases from base `q` of a big-endian word, for `q < 4`. `next` is
+/// the word one byte later, or its last byte alone. Where the two overlap they
+/// agree, so an OR joins them. Taking only the missing bases from a whole
+/// word would need a slower instruction.
+#[inline(always)]
+fn join(word: u64, next: u64, q: usize) -> u64 {
+    word << (2 * q) | next >> (8 - 2 * q)
+}
+
+/// Starts of a row whose windows of k bases share a load.
+const fn group(k: usize) -> usize {
+    match k {
+        ..30 => 4,
+        30 | 31 => 2,
+        _ => 1,
+    }
+}
+
+/// The codes of a row for a constant k, each from the word of its group.
+#[inline(always)]
+fn row<F: Format>(words: [u64; 4], k: usize, masks: Masks, r: usize, reverse: bool) -> [u64; 4] {
+    let mut codes = [0; 4];
+    let mut p = 0;
+    while p < 4 {
+        let i = p % group(k);
+        let below = if ascending::<F>(reverse) {
+            i
+        } else {
+            32 - k - i
+        };
+        let mask = if below + k == 32 {
+            masks.top[r % 2]
+        } else {
+            masks.rest
+        };
+        codes[p] = words[p] >> (2 * below) & mask;
+        p += 1;
+    }
+    codes
+}
+
+/// Run one copy of an expression for each k, which is a constant in it.
+///
+/// The function that it calls is inlined only without debug assertions. A
+/// build without optimization would otherwise keep the locals of all copies
+/// on the stack at once.
+macro_rules! for_k {
+    ($of:ident as $k:ident => $run:expr) => {
+        for_k!($of, $k, $run, 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)
+    };
+    ($of:ident, $k:ident, $run:expr, $($value:literal)*) => {
+        match $of {
+            $($value => { const $k: usize = $value; $run })*
+            _ => unreachable!("k was checked"),
+        }
+    };
+}
+
+/// Masks of k bases.
+///
+/// A code at the top of a word needs a shift alone, and one of 4, 8 or 16
+/// bases can be a whole register. Compilers fold either into the addition of
+/// a sum, which keeps them from adding codes in any other order. A mask that
+/// they do not know prevents that, for one more instruction.
+#[derive(Clone, Copy)]
+struct Masks {
+    /// For codes at the top of a word in even and odd rows.
+    top: [u64; 2],
+    rest: u64,
+}
+
+impl Masks {
+    /// With the given ones hidden from the compiler.
+    #[inline(always)]
+    fn new(k: usize, top: [bool; 2], rest: bool) -> Self {
+        let mask = u64::MAX >> (64 - 2 * k);
+        let hide = |hide| {
+            if hide && k < 32 {
+                core::hint::black_box(mask)
+            } else {
+                mask
+            }
+        };
+        Self {
+            top: top.map(hide),
+            rest: hide(rest),
+        }
+    }
+}
+
+/// Visit all starts of the tiles of a [`payload`].
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn direct<F: Format, const STRANDS: usize>(
+    blocks: &[[u8; 8]],
+    k: usize,
+    split: bool,
+    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+) {
+    let masks = Masks::new(k, [split && k > 28; 2], false);
+    // A counted loop without a test that could end it early, so that
+    // compilers can combine tiles.
+    for (t, tile) in blocks.windows(2).enumerate() {
+        let tile = tile.as_flattened();
+        let mut here = word::<F>(tile, 0, false);
+        for r in 0..STARTS / 4 {
+            let next = word::<F>(tile, r + 1, false);
+            let mut words = [here; 4];
+            for (p, word) in words.iter_mut().enumerate().skip(group(k)) {
+                *word = join(here, next, p - p % group(k));
+            }
+            four::<F, STRANDS>([words; STRANDS], STARTS * t, r, k, masks, visit);
+            here = next;
+        }
+    }
+}
+
+/// Visit all starts of a tile in the buffer.
+#[inline(always)]
+fn full<F: Format, const PLANES: usize, const STRANDS: usize>(
+    tile: [[&[u8]; PLANES]; STRANDS],
+    pos: usize,
+    k: usize,
+    masks: Masks,
+    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+) {
+    // Two loops for two strands, since compilers only unroll small ones.
+    let half = STARTS / 4 / STRANDS;
+    for r in 0..half {
+        four::<F, STRANDS>(load::<F, PLANES, STRANDS>(tile, r), pos, r, k, masks, visit);
+    }
+    if STRANDS > 1 {
+        for r in half..STARTS / 4 {
+            four::<F, STRANDS>(load::<F, PLANES, STRANDS>(tile, r), pos, r, k, masks, visit);
+        }
+    }
+}
+
+/// The word of each start of a row, from the copy for its group.
+#[inline(always)]
+fn load<F: Format, const PLANES: usize, const STRANDS: usize>(
+    tile: [[&[u8]; PLANES]; STRANDS],
+    r: usize,
+) -> [[u64; 4]; STRANDS] {
+    let mut words = [[0; 4]; STRANDS];
+    for s in 0..STRANDS {
+        for p in 0..4 {
+            words[s][p] = word::<F>(tile[s][p * PLANES / 4], r, s == 1);
+        }
+    }
+    words
+}
+
+/// Visit the starts of a tile in the buffer that have a hit.
+#[inline(always)]
+fn part<F: Format, const PLANES: usize, const STRANDS: usize>(
+    tile: [[&[u8]; PLANES]; STRANDS],
+    live: u32,
+    pos: usize,
+    k: usize,
+    masks: Masks,
+    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+) {
+    for r in 0..STARTS / 4 {
+        let mut hits = live >> (4 * r) & 15;
+        if hits == 15 {
+            four::<F, STRANDS>(load::<F, PLANES, STRANDS>(tile, r), pos, r, k, masks, visit);
+            continue;
+        }
+        while hits != 0 {
+            let p = hits.trailing_zeros() as usize;
+            let mut codes = [0; STRANDS];
+            for s in 0..STRANDS {
+                let bases = word::<F>(tile[s][p / group(k)], r, s == 1);
+                let i = p % group(k);
+                let below = if ascending::<F>(s == 1) {
+                    i
+                } else {
+                    32 - k - i
+                };
+                codes[s] = bases >> (2 * below) & masks.rest;
+            }
+            visit(pos + 4 * r + p, codes);
+            hits &= hits - 1;
+        }
+    }
+}
+
+/// Visit the four starts of a row, for a constant k.
+#[inline(always)]
+fn four<F: Format, const STRANDS: usize>(
+    words: [[u64; 4]; STRANDS],
+    pos: usize,
+    r: usize,
+    k: usize,
+    masks: Masks,
+    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+) {
+    // All codes before the first call. It may store them, for all the
+    // compiler knows into the bases.
+    let mut codes = [[0; STRANDS]; 4];
+    for s in 0..STRANDS {
+        let row = row::<F>(words[s], k, masks, r, s == 1);
+        for p in 0..4 {
+            codes[p][s] = row[p];
+        }
+    }
+    let start = pos + 4 * r;
+    visit(start, codes[0]);
+    visit(start + 1, codes[1]);
+    visit(start + 2, codes[2]);
+    visit(start + 3, codes[3]);
+}
+
+/// The payload of a record from which a scan can read its codes as they are:
+/// packed bases without breaks from a whole byte on, for one strand in the
+/// native format.
+#[inline(always)]
+pub(crate) fn payload<'a, F: Format, const STRANDS: usize>(record: Record<'a>) -> Option<&'a [u8]> {
+    if STRANDS == 1
+        && native::<F>(false)
+        && let Record::Packed(view) = record
+        && let (bytes, [], 0, _) = view.planes()
+    {
+        return Some(bytes);
+    }
+    None
+}
+
+/// Visit the first `starts` windows of a [`payload`]. `split` is for
+/// callbacks that may add codes as they are.
+#[inline(always)]
+pub(crate) fn unbuffered<F: Format, const STRANDS: usize>(
+    bytes: &[u8],
+    starts: usize,
+    k: usize,
+    split: bool,
+    mut visit: impl FnMut(usize, [u64; STRANDS]),
+) {
+    let blocks = bytes.as_chunks().0;
+    let tiles = (starts / STARTS).min(blocks.len().saturating_sub(1));
+    if tiles > 0 {
+        let blocks = &blocks[..=tiles];
+        for_k!(k as K => direct::<F, STRANDS>(blocks, K, split, &mut visit));
+    }
+    for r in 8 * tiles..starts.div_ceil(4) {
+        let here = eight(bytes, r);
+        // One byte is all that the native form needs of the next word.
+        let next = bytes.get(r + 8).copied().unwrap_or(0).into();
+        // All four codes first, since a short record has few rows to learn
+        // from which of them end early.
+        let mut codes = [0; 4];
+        for (p, code) in codes.iter_mut().enumerate() {
+            *code = join(here, next, p) >> (64 - 2 * k as u32);
+        }
+        for (p, code) in codes.into_iter().enumerate() {
+            if 4 * r + p < starts {
+                visit(4 * r + p, [code; STRANDS]);
+            }
+        }
+    }
+}
+
+/// Visit every start with a hit and its codes on each strand, by way of a
+/// buffer. Leaves the starts after the last whole tile of a clean record to
+/// the caller. Returns the number of tiles before them. For `split` see
+/// [`unbuffered`].
+#[inline(always)]
+pub(crate) fn buffered<F: Format, const STRANDS: usize>(
+    record: Record<'_>,
+    k: usize,
+    split: bool,
+    mut visit: impl FnMut(usize, [u64; STRANDS]),
+) -> usize {
+    let starts = (record.len() + 1).saturating_sub(k);
+    let tiles = if record.is_clean() {
+        starts / STARTS
+    } else {
+        starts.div_ceil(STARTS)
+    };
+    for_k!(k as K => match const { 4 / group(K) } {
+        1 => chunks::<F, 1, STRANDS>(record, tiles, K, split, &mut visit),
+        2 => chunks::<F, 2, STRANDS>(record, tiles, K, split, &mut visit),
+        _ => chunks::<F, 4, STRANDS>(record, tiles, K, split, &mut visit),
+    });
+    tiles
+}
+
+impl<const PLANES: usize, const STRANDS: usize> Chunk<PLANES, STRANDS> {
+    /// The bytes of tile `t` in each copy, and eight more.
+    #[inline(always)]
+    fn tile_bytes<'a, F: Format>(
+        &'a self,
+        shared: Option<&'a [u8; BYTES]>,
+        t: usize,
+    ) -> [[&'a [u8]; PLANES]; STRANDS] {
+        // Written out, since a loop here would take compilers long. There is
+        // one for each k.
+        let mut tile: [[&[u8]; PLANES]; STRANDS] = [[&[]; PLANES]; STRANDS];
+        tile[0][0] = self.copy::<F>(shared, t, 0, 0);
+        if PLANES > 1 {
+            tile[0][1] = self.copy::<F>(shared, t, 0, 1);
+        }
+        if PLANES > 2 {
+            tile[0][2] = self.copy::<F>(shared, t, 0, 2);
+            tile[0][3] = self.copy::<F>(shared, t, 0, 3);
+        }
+        if STRANDS > 1 {
+            tile[1][0] = self.copy::<F>(shared, t, 1, 0);
+            if PLANES > 1 {
+                tile[1][1] = self.copy::<F>(shared, t, 1, 1);
+            }
+            if PLANES > 2 {
+                tile[1][2] = self.copy::<F>(shared, t, 1, 2);
+                tile[1][3] = self.copy::<F>(shared, t, 1, 3);
+            }
+        }
+        tile
+    }
+
+    #[inline(always)]
+    fn copy<'a, F: Format>(
+        &'a self,
+        shared: Option<&'a [u8; BYTES]>,
+        t: usize,
+        s: usize,
+        p: usize,
+    ) -> &'a [u8] {
+        let bytes = if p == 0 && native::<F>(s == 1) {
+            shared.unwrap_or(&self.bases.bytes)
+        } else {
+            &self.strands[s][p]
+        };
+        &bytes[8 * (t % TILES)..][..16]
+    }
+}
+
+/// Visit the starts of the first `tiles` tiles.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
+    record: Record<'_>,
+    tiles: usize,
+    k: usize,
+    split: bool,
+    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+) {
+    let mut chunk = Chunk::<PLANES, STRANDS>::EMPTY;
+    let mut shared = None;
+    // See `tiles` for the copy.
+    let own = record;
+    let masks = Masks::new(
+        k,
+        [split, split && k > 29],
+        split && matches!(k, 4 | 8 | 16),
+    );
+    if record.is_clean() {
+        // One loop over all tiles, in which compilers can tell how far a
+        // write index of the callback moves.
+        for i in 0..tiles {
+            if i.is_multiple_of(TILES) {
+                shared = chunk.fill::<F>(&own, STARTS * i, k, tiles - i);
+            }
+            let tile = chunk.tile_bytes::<F>(shared, i);
+            full::<F, PLANES, STRANDS>(tile, STARTS * i, k, masks, visit);
+        }
+        return;
+    }
+    for i in 0..tiles {
+        if i.is_multiple_of(TILES) {
+            shared = chunk.fill::<F>(&own, STARTS * i, k, tiles - i);
+        }
+        let live = chunk.live[i % TILES];
+        let tile = chunk.tile_bytes::<F>(shared, i);
+        if live == u32::MAX {
+            full::<F, PLANES, STRANDS>(tile, STARTS * i, k, masks, visit);
+        } else if live != 0 {
+            part::<F, PLANES, STRANDS>(tile, live, STARTS * i, k, masks, visit);
+        }
+    }
+}

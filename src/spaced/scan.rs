@@ -8,7 +8,7 @@ use crate::window::{LANES, Pair};
 use core::marker::PhantomData;
 
 /// Starts between two moves of the buffer, for masks that are not wider.
-const STEP: usize = 4 * STARTS;
+pub(super) const STEP: usize = 4 * STARTS;
 
 /// Blocks of a buffer that is kept on the stack, enough for a span of 128.
 const NEAR: usize = 6;

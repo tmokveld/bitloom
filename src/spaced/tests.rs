@@ -1,3 +1,5 @@
+use super::scan::STEP;
+use super::slices::STARTS;
 use super::{Error, Mask, SpacedScanner, StrandPolicy};
 use crate::dna::{PackedDna, Record};
 use crate::format::{AcgtLsb, AcgtMsb, ActgLsb, ActgMsb, Format};
@@ -206,6 +208,36 @@ fn one_break_under_every_position() {
             text[i] = b'n';
             every_input::<AcgtMsb>(&[mask], &text);
         }
+    }
+}
+
+#[test]
+fn buffers_meet_without_a_seam() {
+    // Starts just before and after a buffer moves on. It does so at `STEP`
+    // unless the longest mask is wider, as the last one is.
+    let mut draw = oracle::random(0x510e_527f);
+    for span in [4, 32, STARTS + 1, STEP + STARTS / 2] {
+        let mask = pattern(&mut draw, span, 24);
+        let step = STEP.max(span).next_multiple_of(STARTS);
+        for starts in [step - 1, step, step + 1, step + STARTS, step + STARTS + 1] {
+            for breaks in [0, 1] {
+                let text = oracle::record(&mut draw, starts + span - 1, breaks);
+                every_input::<AcgtMsb>(&["1101", &mask], &text);
+                every_input::<ActgLsb>(&[&mask], &text);
+            }
+        }
+    }
+}
+
+#[test]
+fn one_break_around_a_buffer_seam() {
+    let mut draw = oracle::random(0xa54f_f53a);
+    let mask = pattern(&mut draw, 40, 24);
+    let clean = oracle::record(&mut draw, STEP + STARTS, 0);
+    for i in STEP - 4..STEP + 44 {
+        let mut text = clean.clone();
+        text[i] = b'n';
+        every_input::<AcgtMsb>(&[&mask], &text);
     }
 }
 

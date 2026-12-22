@@ -104,17 +104,19 @@ impl<const COPIES: usize, const STRANDS: usize> Aligned<COPIES, STRANDS> {
     }
 }
 
-/// The same as [`super::tiles`], for a record with at most [`SHORT`] starts.
+/// The same as [`super::tiles`] from tile `from` on. For few tiles, such as
+/// those of a record with at most [`SHORT`] starts.
 #[inline(always)]
 pub(crate) fn short<F: Format, const COPIES: usize, const STRANDS: usize>(
     record: Record<'_>,
     k: usize,
+    from: usize,
     mut visit: impl FnMut(usize, u32, Aligned<COPIES, STRANDS>),
 ) {
     let starts = (record.len() + 1).saturating_sub(k);
     let clean = record.is_clean();
-    let mut here = word(record, 0);
-    for i in 0..starts.div_ceil(STARTS) {
+    let mut here = word(record, from);
+    for i in from..starts.div_ceil(STARTS) {
         let next = word(record, i + 1);
         let mut live = low(starts - STARTS * i) as u32;
         if !clean {
@@ -165,7 +167,7 @@ fn packed(view: PackedDnaView<'_>, i: usize) -> (u64, u32) {
 
 /// Eight bytes, big-endian, with zeros past the end.
 #[inline(always)]
-fn eight(bytes: &[u8], at: usize) -> u64 {
+pub(super) fn eight(bytes: &[u8], at: usize) -> u64 {
     let Some(rest) = bytes.get(at..) else {
         return 0;
     };

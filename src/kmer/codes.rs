@@ -2,7 +2,7 @@ use super::{Error, Strand, checked_k, choose};
 use crate::block::Block;
 use crate::dna::Record;
 use crate::format::{AcgtMsb, Format};
-use crate::window::{Aligned, BLOCK_PLANES, LANES, Pair, SHORT, STARTS, Tile, short, tiles};
+use crate::window::{self, Aligned, BLOCK_PLANES, LANES, Pair, SHORT, STARTS, Tile, short, tiles};
 use core::marker::PhantomData;
 
 // The scans are always inlined. Otherwise they are too large for it, which
@@ -70,11 +70,13 @@ impl<F: Format> CodeScanner<F> {
 
     /// Call `run` with the same scanner, but k as a constant.
     ///
-    /// Scans take fewer instructions if the compiler knows k, which it does
-    /// if the scanner is made from a constant where it is used. For a k that
-    /// is only known at run time, this selects among one copy of `run` for
-    /// each of the 32 values. That matters for callbacks that do very little
-    /// with a code, and takes several times longer to compile. `run` needs
+    /// Scans of blocks and of short records take fewer instructions if the
+    /// compiler knows k, which it does if the scanner is made from a constant
+    /// where it is used. For a k that is only known at run time, this selects
+    /// among one copy of `run` for each of the 32 values. That matters for
+    /// callbacks that do very little with a code, and takes several times
+    /// longer to compile. Scans of single codes gain nothing on longer
+    /// records, since they have a loop for each k as they are. `run` needs
     /// the attribute, without which it may not be specialized. Builds with
     /// debug assertions make no copies.
     ///
@@ -225,70 +227,24 @@ impl<F: Format> CodeScanner<F> {
 }
 
 /// Visit every start with a hit and its codes on each strand. `split` is for
-/// callbacks that may add codes as they are, see [`tiles`].
+/// callbacks that may add codes as they are.
 #[inline(always)]
 fn words<F: Format, const STRANDS: usize>(
     record: Record<'_>,
     k: usize,
     split: bool,
-    visit: impl FnMut(usize, [u64; STRANDS]),
-) {
-    if is_short(record, k) {
-        return short_words::<F, STRANDS>(record, k, visit);
-    }
-    match k {
-        ..30 => rows::<F, 1, STRANDS>(record, k, split, visit),
-        30 => rows::<F, 2, STRANDS>(record, 30, split, visit),
-        31 => rows::<F, 2, STRANDS>(record, 31, split, visit),
-        _ => rows::<F, 4, STRANDS>(record, 32, split, visit),
-    }
-}
-
-#[inline(always)]
-fn rows<F: Format, const PLANES: usize, const STRANDS: usize>(
-    record: Record<'_>,
-    k: usize,
-    split: bool,
     mut visit: impl FnMut(usize, [u64; STRANDS]),
 ) {
-    tiles::<F, PLANES, STRANDS>(
-        record,
-        k,
-        split,
-        #[inline(always)]
-        |pos, live, tile| {
-            if live == u32::MAX {
-                // One by one, since compilers do not reliably unroll a loop
-                // of this size. Each row then has constant offsets.
-                row::<F, PLANES, STRANDS, 0>(pos, &tile, &mut visit);
-                row::<F, PLANES, STRANDS, 1>(pos, &tile, &mut visit);
-                row::<F, PLANES, STRANDS, 2>(pos, &tile, &mut visit);
-                row::<F, PLANES, STRANDS, 3>(pos, &tile, &mut visit);
-                row::<F, PLANES, STRANDS, 4>(pos, &tile, &mut visit);
-                row::<F, PLANES, STRANDS, 5>(pos, &tile, &mut visit);
-                row::<F, PLANES, STRANDS, 6>(pos, &tile, &mut visit);
-                row::<F, PLANES, STRANDS, 7>(pos, &tile, &mut visit);
-                return;
-            }
-            for r in 0..STARTS / 4 {
-                let mut hits = live >> (4 * r) & 15;
-                let start = pos + 4 * r;
-                if hits == 15 {
-                    let codes = tile.row::<F>(r);
-                    visit(start, codes[0]);
-                    visit(start + 1, codes[1]);
-                    visit(start + 2, codes[2]);
-                    visit(start + 3, codes[3]);
-                    continue;
-                }
-                while hits != 0 {
-                    let phase = hits.trailing_zeros() as usize;
-                    visit(start + phase, tile.code::<F>(r, phase));
-                    hits &= hits - 1;
-                }
-            }
-        },
-    );
+    if let Some(bytes) = window::payload::<F, STRANDS>(record) {
+        let starts = (record.len() + 1).saturating_sub(k);
+        return window::unbuffered::<F, STRANDS>(bytes, starts, k, split, visit);
+    }
+    let done = if is_short(record, k) {
+        0
+    } else {
+        window::buffered::<F, STRANDS>(record, k, split, &mut visit)
+    };
+    short_words::<F, STRANDS>(record, k, done, visit);
 }
 
 /// Whether a record is best read without a buffer.
@@ -297,18 +253,19 @@ fn is_short(record: Record<'_>, k: usize) -> bool {
     record.len() < SHORT + k
 }
 
-/// The same as [`words`] for a short record and any k.
+/// The same as [`words`] from tile `from` on, for a few tiles and any k.
 #[inline(always)]
 fn short_words<F: Format, const STRANDS: usize>(
     record: Record<'_>,
     k: usize,
+    from: usize,
     visit: impl FnMut(usize, [u64; STRANDS]),
 ) {
     match k {
-        ..30 => short_rows::<F, 1, STRANDS>(record, k, visit),
-        30 => short_rows::<F, 2, STRANDS>(record, 30, visit),
-        31 => short_rows::<F, 2, STRANDS>(record, 31, visit),
-        _ => short_rows::<F, 4, STRANDS>(record, 32, visit),
+        ..30 => short_rows::<F, 1, STRANDS>(record, k, from, visit),
+        30 => short_rows::<F, 2, STRANDS>(record, 30, from, visit),
+        31 => short_rows::<F, 2, STRANDS>(record, 31, from, visit),
+        _ => short_rows::<F, 4, STRANDS>(record, 32, from, visit),
     }
 }
 
@@ -316,11 +273,13 @@ fn short_words<F: Format, const STRANDS: usize>(
 fn short_rows<F: Format, const COPIES: usize, const STRANDS: usize>(
     record: Record<'_>,
     k: usize,
+    from: usize,
     mut visit: impl FnMut(usize, [u64; STRANDS]),
 ) {
     short::<F, COPIES, STRANDS>(
         record,
         k,
+        from,
         #[inline(always)]
         |pos, live, tile| {
             if (COPIES == 1 || STRANDS == 1) && live == u32::MAX {
@@ -398,6 +357,7 @@ fn short_blocks<F: Format, const COPIES: usize, const STRANDS: usize>(
     short::<F, COPIES, STRANDS>(
         record,
         k,
+        0,
         #[inline(always)]
         |pos, live, tile| {
             for g in 0..STARTS / LANES {
@@ -417,23 +377,6 @@ fn short_blocks<F: Format, const COPIES: usize, const STRANDS: usize>(
             }
         },
     );
-}
-
-/// Visit the four starts of a row, all with a hit.
-#[inline(always)]
-fn row<F: Format, const PLANES: usize, const STRANDS: usize, const ROW: usize>(
-    pos: usize,
-    tile: &Tile<'_, PLANES, STRANDS>,
-    visit: &mut impl FnMut(usize, [u64; STRANDS]),
-) {
-    // All codes before the first call. It may store them, for all the
-    // compiler knows into the bases.
-    let codes = tile.row::<F>(ROW);
-    let start = pos + 4 * ROW;
-    visit(start, codes[0]);
-    visit(start + 1, codes[1]);
-    visit(start + 2, codes[2]);
-    visit(start + 3, codes[3]);
 }
 
 /// Visit every eight starts with a hit as a block for each strand.

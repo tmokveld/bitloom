@@ -2,7 +2,7 @@ use super::oracle::{self, code, opposite};
 use crate::dna::{PackedDna, Record};
 use crate::format::{AcgtLsb, AcgtMsb, ActgLsb, ActgMsb, Format};
 use crate::kmer::{Block, CodeScanner, DnaKmer, Strand};
-use crate::window::SHORT;
+use crate::window::{SHORT, STARTS};
 
 type Hit = (usize, u64, u64);
 
@@ -23,33 +23,63 @@ fn canonical((pos, f, r): Hit) -> (usize, u64, Strand) {
 
 // All six scans against the same ordered hits. The callbacks stay calls. The
 // scans would otherwise compile them again for every k and start in a tile.
+// Each scan has a function of its own, since many in one take far longer to
+// compile.
 fn check<F: Format>(record: Record<'_>, want: &[Hit], k: usize) {
     let scanner = CodeScanner::new(k).unwrap().format::<F>();
     let forward: Vec<_> = want.iter().map(|h| (h.0, h.1)).collect();
     let keys: Vec<_> = want.iter().map(|&h| canonical(h)).collect();
+    assert_eq!(scan(&scanner, record), forward, "scan k={k}");
+    assert_eq!(scan_both(&scanner, record), want, "scan_both k={k}");
+    assert_eq!(
+        scan_canonical(&scanner, record),
+        keys,
+        "scan_canonical k={k}"
+    );
+    assert_eq!(blocks(&scanner, record), forward, "blocks k={k}");
+    assert_eq!(blocks_both(&scanner, record), want, "blocks_both k={k}");
+    let got = blocks_canonical(&scanner, record);
+    assert!(got.into_iter().eq(keys.iter().map(|h| (h.0, h.1))));
+}
 
+#[inline(never)]
+fn scan<F: Format>(scanner: &CodeScanner<F>, record: Record<'_>) -> Vec<(usize, u64)> {
     let mut got = Vec::new();
     scanner.scan(
         record,
         #[inline(never)]
         |i, f| got.push((i, f)),
     );
-    assert_eq!(got, forward, "scan k={k}");
+    got
+}
+
+#[inline(never)]
+fn scan_both<F: Format>(scanner: &CodeScanner<F>, record: Record<'_>) -> Vec<Hit> {
     let mut got = Vec::new();
     scanner.scan_both(
         record,
         #[inline(never)]
         |i, f, r| got.push((i, f, r)),
     );
-    assert_eq!(got, want, "scan_both k={k}");
+    got
+}
+
+#[inline(never)]
+fn scan_canonical<F: Format>(
+    scanner: &CodeScanner<F>,
+    record: Record<'_>,
+) -> Vec<(usize, u64, Strand)> {
     let mut got = Vec::new();
     scanner.scan_canonical(
         record,
         #[inline(never)]
         |i, key, strand| got.push((i, key, strand)),
     );
-    assert_eq!(got, keys, "scan_canonical k={k}");
+    got
+}
 
+#[inline(never)]
+fn blocks<F: Format>(scanner: &CodeScanner<F>, record: Record<'_>) -> Vec<(usize, u64)> {
     let mut got = Vec::new();
     let mut next = 0;
     scanner.blocks(
@@ -64,7 +94,11 @@ fn check<F: Format>(record: Record<'_>, want: &[Hit], k: usize) {
             assert!(block.hits().map(|h| h.1).eq(dense[..n].iter().copied()));
         },
     );
-    assert_eq!(got, forward, "blocks k={k}");
+    got
+}
+
+#[inline(never)]
+fn blocks_both<F: Format>(scanner: &CodeScanner<F>, record: Record<'_>) -> Vec<Hit> {
     let mut got = Vec::new();
     scanner.blocks_both(
         record,
@@ -74,14 +108,18 @@ fn check<F: Format>(record: Record<'_>, want: &[Hit], k: usize) {
             got.extend(a.hits().zip(b.hits()).map(|((i, f), (_, r))| (i, f, r)));
         },
     );
-    assert_eq!(got, want, "blocks_both k={k}");
+    got
+}
+
+#[inline(never)]
+fn blocks_canonical<F: Format>(scanner: &CodeScanner<F>, record: Record<'_>) -> Vec<(usize, u64)> {
     let mut got = Vec::new();
     scanner.blocks_canonical(
         record,
         #[inline(never)]
         |block| got.extend(block.hits()),
     );
-    assert!(got.iter().copied().eq(keys.iter().map(|h| (h.0, h.1))));
+    got
 }
 
 fn every_input<F: Format>(text: &[u8], k: usize) {
@@ -125,6 +163,40 @@ fn buffers_meet_without_a_seam() {
         for len in [1023 + k, 1024 + k, 1055 + k, 1056 + k, 2047 + k, 2200] {
             for breaks in [0, 1, 40] {
                 every_format(&oracle::record(&mut draw, len, breaks), k);
+            }
+        }
+    }
+}
+
+#[test]
+fn parts_of_a_packed_record() {
+    // The bases on both sides of a part must not reach its codes. The parts
+    // begin in every place of a byte, and end before and after whole tiles.
+    let mut draw = oracle::random(0x6a09_e667);
+    let text = oracle::record(&mut draw, 5 * STARTS, 0);
+    let dna = PackedDna::encode(&text);
+    let broken = [&text[..], b"N"].concat();
+    let broken = PackedDna::encode(&broken);
+    for k in [1, 21, 28, 29, 30, 31, 32] {
+        for starts in [
+            1,
+            2,
+            3,
+            4,
+            5,
+            STARTS - 1,
+            STARTS,
+            STARTS + 1,
+            3 * STARTS + 2,
+        ] {
+            for from in 0..9 {
+                let range = from..from + starts + k - 1;
+                for dna in [&dna, &broken] {
+                    let part = dna.view().slice(range.clone()).unwrap();
+                    let text = &text[range.clone()];
+                    check::<AcgtMsb>(part.into(), &expected::<AcgtMsb>(text, k), k);
+                    check::<ActgLsb>(part.into(), &expected::<ActgLsb>(text, k), k);
+                }
             }
         }
     }

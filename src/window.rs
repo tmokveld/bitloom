@@ -4,16 +4,18 @@
 //! One unaligned 64-bit load covers the windows at all four starts from
 //! there if they have at most 29 bases. One shift brings the last of them
 //! to the bottom of the word. A constant shift and a mask then give each
-//! code, so that a scan needs no loop of its own for each k. Wider windows
-//! read two or four copies of the bases, each moved ahead for its own
-//! starts.
+//! code, so that a scan of blocks needs no loop of its own for each k. Wider
+//! windows read two or four copies of the bases, each moved ahead for its
+//! own starts. Scans of single codes gain more from such loops and have them,
+//! see [`words`].
 //!
 //! No window needs a reverse complement or conversion of its own. Each
 //! strand and format has its own copy of the bases, made byte by byte: a
 //! big-endian load has the first base in the high digits, a little-endian
 //! load of bytes with their digits reversed has it in the low ones. The
 //! native format reads the forward strand from the record where it can.
-//! Short records take the simpler way in [`short`].
+//! Short records take the simpler way in [`short`], unless [`words`] needs no
+//! buffer for them.
 
 use crate::dna::Record;
 use crate::format::{Encoding, Format, lsb};
@@ -21,10 +23,12 @@ use crate::format::{Encoding, Format, lsb};
 mod lanes;
 mod short;
 mod source;
+mod words;
 pub(crate) use lanes::Pair;
 pub(crate) use short::{Aligned, SHORT, short};
 use source::Bases;
 pub(crate) use source::block;
+pub(crate) use words::{buffered, payload, unbuffered};
 
 /// Starts per tile. A window of 32 bases at the last one needs 63.
 pub(crate) const STARTS: usize = 32;
@@ -250,40 +254,6 @@ impl<const PLANES: usize, const STRANDS: usize> Tile<'_, PLANES, STRANDS> {
             (Self::GROUP - 1 - i, mask)
         };
         word >> (2 * below) & mask
-    }
-
-    /// The code at start `4 * row + phase` on each strand.
-    #[inline(always)]
-    pub(crate) fn code<F: Format>(&self, row: usize, phase: usize) -> [u64; STRANDS] {
-        let mut codes = [0; STRANDS];
-        let mut strand = 0;
-        while strand < STRANDS {
-            let word = self.word::<F>(strand, phase / Self::GROUP, row);
-            codes[strand] = self.cut::<F>(word, strand, phase % Self::GROUP);
-            strand += 1;
-        }
-        codes
-    }
-
-    /// The codes at the starts `4 * row..` on each strand.
-    #[inline(always)]
-    pub(crate) fn row<F: Format>(&self, row: usize) -> [[u64; STRANDS]; 4] {
-        let mut codes = [[0; STRANDS]; 4];
-        let mut strand = 0;
-        while strand < STRANDS {
-            let mut p = 0;
-            while p < PLANES {
-                let word = self.word::<F>(strand, p, row);
-                let mut i = 0;
-                while i < Self::GROUP {
-                    codes[Self::GROUP * p + i][strand] = self.cut::<F>(word, strand, i);
-                    i += 1;
-                }
-                p += 1;
-            }
-            strand += 1;
-        }
-        codes
     }
 }
 
