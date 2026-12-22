@@ -5,6 +5,11 @@
 //! has further copies of the bases, and without a buffer the word one byte
 //! later has the rest. Rows without a break have a loop for each k: with
 //! constant shifts, most codes are a single instruction.
+//!
+//! One strand on AArch64 is different. Compilers turn such a loop into vectors,
+//! which Apple CPUs run faster than scalars, but Neoverse only at half the
+//! speed. There all k up to 29 share a loop that compilers leave scalar. It is
+//! the fastest on Neoverse, and on Apple CPUs up to a quarter slower than vectors.
 
 use super::short::eight;
 use super::{BYTES, Chunk, STARTS, TILES, ascending, native};
@@ -45,11 +50,27 @@ const fn group(k: usize) -> usize {
     }
 }
 
-/// The codes of a row for a constant k, each from the word of its group.
+/// The codes of a row, each from the word of its group.
 #[inline(always)]
 fn row<F: Format>(words: [u64; 4], k: usize, masks: Masks, r: usize, reverse: bool) -> [u64; 4] {
     let mut codes = [0; 4];
     let mut p = 0;
+    if let Some(spare) = masks.spare {
+        // One shift by a variable for the row, then constant ones.
+        let up = ascending::<F>(reverse);
+        let word = if up {
+            words[0]
+        } else {
+            words[0] >> (spare & 63)
+        };
+        while p < 4 {
+            let below = if up { p } else { 3 - p };
+            let mask = if p == 0 { masks.top[r % 2] } else { masks.rest };
+            codes[p] = word >> (2 * below) & mask;
+            p += 1;
+        }
+        return codes;
+    }
     while p < 4 {
         let i = p % group(k);
         let below = if ascending::<F>(reverse) {
@@ -98,9 +119,31 @@ struct Masks {
     /// For codes at the top of a word in even and odd rows.
     top: [u64; 2],
     rest: u64,
+    /// Bits below the last code of a big-endian word, if k is not a constant.
+    spare: Option<u32>,
 }
 
 impl Masks {
+    /// For a loop that all k up to 29 share. Hides everything about k, and
+    /// that the masks are the same. That keeps the loop scalar.
+    #[inline(always)]
+    fn shared(k: usize) -> Self {
+        use core::hint::black_box;
+        let mask = u64::MAX >> (64 - 2 * k);
+        Self {
+            top: [black_box(mask); 2],
+            rest: black_box(mask),
+            spare: Some(black_box(2 * (29 - k) as u32)),
+        }
+    }
+
+    /// For the loops over the buffer with a constant k.
+    #[inline(always)]
+    fn buffered<const STRANDS: usize>(k: usize, split: bool) -> Self {
+        let whole = matches!(k, 4 | 8 | 16);
+        Self::new::<STRANDS>(k, [split, split && k > 29], split && whole)
+    }
+
     /// With the given ones hidden from the compiler.
     #[inline(always)]
     fn new<const STRANDS: usize>(k: usize, top: [bool; 2], rest: bool) -> Self {
@@ -115,6 +158,7 @@ impl Masks {
         Self {
             top: top.map(hide),
             rest: hide(rest),
+            spare: None,
         }
     }
 }
@@ -204,8 +248,8 @@ fn part<F: Format, const PLANES: usize, const STRANDS: usize>(
             let p = hits.trailing_zeros() as usize;
             let mut codes = [0; STRANDS];
             for s in 0..STRANDS {
-                let bases = word::<F>(tile[s][p / group(k)], r, s == 1);
-                let i = p % group(k);
+                let bases = word::<F>(tile[s][p * PLANES / 4], r, s == 1);
+                let i = p % (4 / PLANES);
                 let below = if ascending::<F>(s == 1) {
                     i
                 } else {
@@ -248,10 +292,11 @@ fn four<F: Format, const STRANDS: usize>(
 
 /// The payload of a record from which a scan can read its codes as they are:
 /// packed bases without breaks from a whole byte on, for one strand in the
-/// native format.
+/// native format. AArch64 has no use for it, see the [module](self).
 #[inline(always)]
 pub(crate) fn payload<'a, F: Format, const STRANDS: usize>(record: Record<'a>) -> Option<&'a [u8]> {
     if STRANDS == 1
+        && !cfg!(target_arch = "aarch64")
         && native::<F>(false)
         && let Record::Packed(view) = record
         && let (bytes, [], 0, _) = view.planes()
@@ -314,10 +359,24 @@ pub(crate) fn buffered<F: Format, const STRANDS: usize>(
     } else {
         starts.div_ceil(STARTS)
     };
-    for_k!(k as K => match const { 4 / group(K) } {
-        1 => chunks::<F, 1, STRANDS>(record, tiles, K, split, &mut visit),
-        2 => chunks::<F, 2, STRANDS>(record, tiles, K, split, &mut visit),
-        _ => chunks::<F, 4, STRANDS>(record, tiles, K, split, &mut visit),
+    if STRANDS == 1 && cfg!(target_arch = "aarch64") {
+        let masks = |k| Masks::buffered::<STRANDS>(k, split);
+        let visit = &mut visit;
+        match k {
+            ..30 => chunks::<F, 1, STRANDS>(record, tiles, k, split, Masks::shared(k), visit),
+            30 => chunks::<F, 2, STRANDS>(record, tiles, 30, split, masks(30), visit),
+            31 => chunks::<F, 2, STRANDS>(record, tiles, 31, split, masks(31), visit),
+            _ => chunks::<F, 4, STRANDS>(record, tiles, 32, split, masks(32), visit),
+        }
+        return tiles;
+    }
+    for_k!(k as K => {
+        let masks = Masks::buffered::<STRANDS>(K, split);
+        match const { 4 / group(K) } {
+            1 => chunks::<F, 1, STRANDS>(record, tiles, K, split, masks, &mut visit),
+            2 => chunks::<F, 2, STRANDS>(record, tiles, K, split, masks, &mut visit),
+            _ => chunks::<F, 4, STRANDS>(record, tiles, K, split, masks, &mut visit),
+        }
     });
     tiles
 }
@@ -378,17 +437,13 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
     tiles: usize,
     k: usize,
     split: bool,
+    masks: Masks,
     visit: &mut impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     let mut chunk = Chunk::<PLANES, STRANDS>::EMPTY;
     let mut shared = None;
     // See `tiles` for the copy.
     let own = record;
-    let masks = Masks::new::<STRANDS>(
-        k,
-        [split, split && k > 29],
-        split && matches!(k, 4 | 8 | 16),
-    );
     if STRANDS == 1 && cfg!(target_arch = "x86_64") {
         // Compilers turn the four codes of a row into one vector operation
         // in the loop for packed bases, but not in `full`.
@@ -417,6 +472,14 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
         }
         return;
     }
+    // Compilers know that the low five bits of a first start are zero. On AArch64
+    // they then insert the rest of a position there, which takes two
+    // instructions. If they do not know, they add.
+    let mut pos = if cfg!(target_arch = "aarch64") {
+        core::hint::black_box(0)
+    } else {
+        0
+    };
     if record.is_clean() {
         // One loop over all tiles, in which compilers can tell how far a
         // write index of the callback moves.
@@ -425,7 +488,8 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
                 shared = chunk.fill::<F>(&own, STARTS * i, k, tiles - i);
             }
             let tile = chunk.tile_bytes::<F>(shared, i);
-            full::<F, PLANES, STRANDS>(tile, STARTS * i, k, masks, visit);
+            full::<F, PLANES, STRANDS>(tile, pos, k, masks, visit);
+            pos += STARTS;
         }
         return;
     }
@@ -436,9 +500,10 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
         let live = chunk.live[i % TILES];
         let tile = chunk.tile_bytes::<F>(shared, i);
         if live == u32::MAX {
-            full::<F, PLANES, STRANDS>(tile, STARTS * i, k, masks, visit);
+            full::<F, PLANES, STRANDS>(tile, pos, k, masks, visit);
         } else if live != 0 {
-            part::<F, PLANES, STRANDS>(tile, live, STARTS * i, k, masks, visit);
+            part::<F, PLANES, STRANDS>(tile, live, pos, k, masks, visit);
         }
+        pos += STARTS;
     }
 }
