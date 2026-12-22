@@ -8,8 +8,8 @@
 //!
 //! One strand on AArch64 is different. Compilers turn such a loop into vectors,
 //! which Apple CPUs run faster than scalars, but Neoverse only at half the
-//! speed. There all k up to 29 share a loop that compilers leave scalar. It is
-//! the fastest on Neoverse, and on Apple CPUs up to a quarter slower than vectors.
+//! speed. Outside of Apple systems all k up to 29 share a loop that compilers
+//! leave scalar, see [`SCALAR`].
 
 use super::short::eight;
 use super::{BYTES, Chunk, STARTS, TILES, ascending, native};
@@ -49,6 +49,11 @@ const fn group(k: usize) -> usize {
         _ => 1,
     }
 }
+
+/// Whether one strand is better scanned without vectors. The target system
+/// stands for the CPU here: AArch64 is Apple silicon on Apple systems, and most
+/// likely Neoverse or similar elsewhere.
+pub(crate) const SCALAR: bool = cfg!(all(target_arch = "aarch64", not(target_vendor = "apple")));
 
 /// The codes of a row, each from the word of its group.
 #[inline(always)]
@@ -290,8 +295,7 @@ fn four<F: Format, const STRANDS: usize>(
 
 /// The payload of a record from which a scan can read its codes as they are:
 /// packed bases without breaks from a whole byte on, for one strand in the
-/// native format. For AArch64 this only pays in short records, see the
-/// [module](self).
+/// native format. With [`SCALAR`] loops this only pays in short records.
 #[inline(always)]
 pub(crate) fn payload<'a, F: Format, const STRANDS: usize>(record: Record<'a>) -> Option<&'a [u8]> {
     if STRANDS == 1
@@ -357,7 +361,7 @@ pub(crate) fn buffered<F: Format, const STRANDS: usize>(
     } else {
         starts.div_ceil(STARTS)
     };
-    if STRANDS == 1 && cfg!(target_arch = "aarch64") {
+    if STRANDS == 1 && SCALAR {
         let visit = &mut visit;
         match k {
             ..30 => chunks::<F, 1, STRANDS>(record, tiles, k, split, true, visit),

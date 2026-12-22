@@ -28,7 +28,7 @@ pub(crate) use lanes::Pair;
 pub(crate) use short::{Aligned, SHORT, short};
 use source::Bases;
 pub(crate) use source::block;
-pub(crate) use words::{buffered, payload, unbuffered};
+pub(crate) use words::{SCALAR, buffered, payload, unbuffered};
 
 /// Starts per tile. A window of 32 bases at the last one needs 63.
 pub(crate) const STARTS: usize = 32;
