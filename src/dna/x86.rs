@@ -55,7 +55,7 @@ mod sse2 {
             return (digits & live, live.to_bitmask());
         }
         // Baseline x86-64 has compares but no byte shuffle.
-        let [a, c, g, t] = [b'a', b'c', b'g', b't'].map(|letter| x.simd_eq(u8x16::splat(letter)));
+        let [a, c, g, t] = b"acgt".map(|letter| x.simd_eq(u8x16::splat(letter)));
         let (low, high) = match F::ENCODING {
             Encoding::Acgt => (c | t, g | t),
             Encoding::Actg => (c | g, g | t),
