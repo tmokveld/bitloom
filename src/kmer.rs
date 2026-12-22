@@ -84,19 +84,22 @@ fn padding(k: u8) -> u32 {
     u64::BITS - 2 * u32::from(k)
 }
 
-/// The smaller code and the strand it comes from.
+/// The smaller code and the strand it comes from. Set `tie` unless the codes are
+/// known to differ.
 #[inline(always)]
-pub(crate) fn choose(forward: u64, reverse: u64) -> (u64, Strand) {
-    // Select the key independently. Testing the tie directly avoids a
-    // per-word lookup from Ordering to Strand in the packed scan.
-    let strand = if forward == reverse {
+pub(crate) fn choose(forward: u64, reverse: u64, tie: bool) -> (u64, Strand) {
+    // Both results from one comparison. Compilers do not see that a minimum and
+    // `forward > reverse` need the same one, and the loops of a scan are
+    // limited by instructions that use its flags.
+    let less = forward < reverse;
+    let strand = if tie && forward == reverse {
         Strand::Palindrome
-    } else if forward > reverse {
-        Strand::Reverse
-    } else {
+    } else if less {
         Strand::Forward
+    } else {
+        Strand::Reverse
     };
-    (forward.min(reverse), strand)
+    (if less { forward } else { reverse }, strand)
 }
 
 /// A packed DNA word. Equality and hashing include the length: `A` and `AA`
@@ -266,7 +269,7 @@ impl DnaKmer {
     /// ```
     #[inline]
     pub fn canonical(self) -> (Self, Strand) {
-        let (bits, strand) = choose(self.bits, self.reverse_complement().bits);
+        let (bits, strand) = choose(self.bits, self.reverse_complement().bits, true);
         (Self { bits, ..self }, strand)
     }
 }

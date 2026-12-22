@@ -124,7 +124,7 @@ impl<F: Format> CodeScanner<F> {
             self.k(),
             true,
             #[inline(always)]
-            |start, [code]| visit(start, code),
+            |start, [code], _| visit(start, code),
         );
     }
 
@@ -140,7 +140,7 @@ impl<F: Format> CodeScanner<F> {
             self.k(),
             true,
             #[inline(always)]
-            |start, [f, r]| visit(start, f, r),
+            |start, [f, r], _| visit(start, f, r),
         );
     }
 
@@ -158,8 +158,8 @@ impl<F: Format> CodeScanner<F> {
             self.k(),
             false,
             #[inline(always)]
-            |start, [forward, reverse]| {
-                let (code, strand) = choose(forward, reverse);
+            |start, [forward, reverse], tie| {
+                let (code, strand) = choose(forward, reverse, tie);
                 visit(start, code, strand);
             },
         );
@@ -226,14 +226,15 @@ impl<F: Format> CodeScanner<F> {
     }
 }
 
-/// Visit every start with a hit and its codes on each strand. `split` is for
-/// callbacks that may add codes as they are.
+/// Visit every start with a hit, its codes on each strand and whether those of
+/// two strands can be equal. `split` is for callbacks that may add codes as they
+/// are.
 #[inline(always)]
 fn words<F: Format, const STRANDS: usize>(
     record: Record<'_>,
     k: usize,
     split: bool,
-    mut visit: impl FnMut(usize, [u64; STRANDS]),
+    mut visit: impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     if let Some(bytes) = window::payload::<F, STRANDS>(record) {
         let starts = (record.len() + 1).saturating_sub(k);
@@ -259,7 +260,7 @@ fn short_words<F: Format, const STRANDS: usize>(
     record: Record<'_>,
     k: usize,
     from: usize,
-    visit: impl FnMut(usize, [u64; STRANDS]),
+    visit: impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     match k {
         ..30 => short_rows::<F, 1, STRANDS>(record, k, from, visit),
@@ -274,7 +275,7 @@ fn short_rows<F: Format, const COPIES: usize, const STRANDS: usize>(
     record: Record<'_>,
     k: usize,
     from: usize,
-    mut visit: impl FnMut(usize, [u64; STRANDS]),
+    mut visit: impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     short::<F, COPIES, STRANDS>(
         record,
@@ -312,7 +313,7 @@ fn short_row<F: Format, const COPIES: usize, const STRANDS: usize, const ROW: us
     pos: usize,
     live: u32,
     tile: &Aligned<COPIES, STRANDS>,
-    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+    visit: &mut impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     let (start, hits) = (pos + 4 * ROW, live >> (4 * ROW) & 15);
     if hits == 0 {
@@ -320,15 +321,15 @@ fn short_row<F: Format, const COPIES: usize, const STRANDS: usize, const ROW: us
     }
     let codes = tile.row::<F>(ROW);
     if hits == 15 {
-        visit(start, codes[0]);
-        visit(start + 1, codes[1]);
-        visit(start + 2, codes[2]);
-        visit(start + 3, codes[3]);
+        visit(start, codes[0], true);
+        visit(start + 1, codes[1], true);
+        visit(start + 2, codes[2], true);
+        visit(start + 3, codes[3], true);
         return;
     }
     for (phase, codes) in codes.into_iter().enumerate() {
         if hits >> phase & 1 != 0 {
-            visit(start + phase, codes);
+            visit(start + phase, codes, true);
         }
     }
 }

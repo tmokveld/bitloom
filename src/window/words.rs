@@ -127,7 +127,7 @@ fn direct<F: Format, const STRANDS: usize>(
     pos: usize,
     k: usize,
     split: bool,
-    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+    visit: &mut impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     let masks = Masks::new::<STRANDS>(k, [split && k > 28; 2], false);
     // A counted loop without a test that could end it early, so that
@@ -155,7 +155,7 @@ fn full<F: Format, const PLANES: usize, const STRANDS: usize>(
     pos: usize,
     k: usize,
     masks: Masks,
-    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+    visit: &mut impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     // Two loops for two strands, since compilers only unroll small ones.
     let half = STARTS / 4 / STRANDS;
@@ -192,7 +192,7 @@ fn part<F: Format, const PLANES: usize, const STRANDS: usize>(
     pos: usize,
     k: usize,
     masks: Masks,
-    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+    visit: &mut impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     for r in 0..STARTS / 4 {
         let mut hits = live >> (4 * r) & 15;
@@ -213,7 +213,7 @@ fn part<F: Format, const PLANES: usize, const STRANDS: usize>(
                 };
                 codes[s] = bases >> (2 * below) & masks.rest;
             }
-            visit(pos + 4 * r + p, codes);
+            visit(pos + 4 * r + p, codes, k.is_multiple_of(2));
             hits &= hits - 1;
         }
     }
@@ -227,7 +227,7 @@ fn four<F: Format, const STRANDS: usize>(
     r: usize,
     k: usize,
     masks: Masks,
-    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+    visit: &mut impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     // All codes before the first call. It may store them, for all the
     // compiler knows into the bases.
@@ -239,10 +239,11 @@ fn four<F: Format, const STRANDS: usize>(
         }
     }
     let start = pos + 4 * r;
-    visit(start, codes[0]);
-    visit(start + 1, codes[1]);
-    visit(start + 2, codes[2]);
-    visit(start + 3, codes[3]);
+    let tie = k.is_multiple_of(2);
+    visit(start, codes[0], tie);
+    visit(start + 1, codes[1], tie);
+    visit(start + 2, codes[2], tie);
+    visit(start + 3, codes[3], tie);
 }
 
 /// The payload of a record from which a scan can read its codes as they are:
@@ -261,14 +262,16 @@ pub(crate) fn payload<'a, F: Format, const STRANDS: usize>(record: Record<'a>) -
 }
 
 /// Visit the first `starts` windows of a [`payload`]. `split` is for
-/// callbacks that may add codes as they are.
+/// callbacks that may add codes as they are. The last argument of `visit` tells
+/// whether the codes of two strands can be equal. No base is its own complement,
+/// so a window with a base in the middle differs from its reverse complement.
 #[inline(always)]
 pub(crate) fn unbuffered<F: Format, const STRANDS: usize>(
     bytes: &[u8],
     starts: usize,
     k: usize,
     split: bool,
-    mut visit: impl FnMut(usize, [u64; STRANDS]),
+    mut visit: impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     let blocks = bytes.as_chunks().0;
     let tiles = (starts / STARTS).min(blocks.len().saturating_sub(1));
@@ -288,7 +291,7 @@ pub(crate) fn unbuffered<F: Format, const STRANDS: usize>(
         }
         for (p, code) in codes.into_iter().enumerate() {
             if 4 * r + p < starts {
-                visit(4 * r + p, [code; STRANDS]);
+                visit(4 * r + p, [code; STRANDS], k.is_multiple_of(2));
             }
         }
     }
@@ -296,14 +299,14 @@ pub(crate) fn unbuffered<F: Format, const STRANDS: usize>(
 
 /// Visit every start with a hit and its codes on each strand, by way of a
 /// buffer. Leaves the starts after the last whole tile of a clean record to
-/// the caller. Returns the number of tiles before them. For `split` see
-/// [`unbuffered`].
+/// the caller. Returns the number of tiles before them. For `split` and
+/// `visit` see [`unbuffered`].
 #[inline(always)]
 pub(crate) fn buffered<F: Format, const STRANDS: usize>(
     record: Record<'_>,
     k: usize,
     split: bool,
-    mut visit: impl FnMut(usize, [u64; STRANDS]),
+    mut visit: impl FnMut(usize, [u64; STRANDS], bool),
 ) -> usize {
     let starts = (record.len() + 1).saturating_sub(k);
     let tiles = if record.is_clean() {
@@ -375,7 +378,7 @@ fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
     tiles: usize,
     k: usize,
     split: bool,
-    visit: &mut impl FnMut(usize, [u64; STRANDS]),
+    visit: &mut impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     let mut chunk = Chunk::<PLANES, STRANDS>::EMPTY;
     let mut shared = None;

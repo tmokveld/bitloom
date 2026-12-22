@@ -141,7 +141,7 @@ impl<F: Format> SpacedScanner<F> {
             #[inline(always)]
             |pos, mask, [f, r], live| match live {
                 [true, true] => {
-                    let (code, strand) = choose(f, r);
+                    let (code, strand) = choose(f, r, true);
                     visit(pos, mask, code, strand);
                 }
                 _ if policy == StrandPolicy::Both => {}
