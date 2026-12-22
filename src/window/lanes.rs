@@ -1,15 +1,16 @@
 //! Two 64-bit lanes. A vector where the `simd` feature supports the target,
-//! otherwise two scalars.
+//! otherwise two scalars. Also scalars on x86-64: SSE2 cannot compare 64-bit
+//! lanes, and with AVX2 compilers combine four scalars into one vector.
 
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", not(target_arch = "x86_64")))]
 type Repr = wide::u64x2;
-#[cfg(not(feature = "simd"))]
+#[cfg(any(not(feature = "simd"), target_arch = "x86_64"))]
 type Repr = [u64; 2];
 
 #[derive(Clone, Copy)]
 pub(crate) struct Pair(Repr);
 
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", not(target_arch = "x86_64")))]
 impl Pair {
     #[inline(always)]
     pub(crate) fn new(lanes: [u64; 2]) -> Self {
@@ -28,7 +29,7 @@ impl Pair {
     }
 }
 
-#[cfg(not(feature = "simd"))]
+#[cfg(any(not(feature = "simd"), target_arch = "x86_64"))]
 impl Pair {
     #[inline(always)]
     pub(crate) fn new(lanes: [u64; 2]) -> Self {
