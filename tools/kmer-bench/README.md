@@ -33,7 +33,7 @@ Record the revision, CPU, compiler and `RUSTFLAGS` with the CSV. The bench profi
 | `packed-canonical` | Visit positioned canonical keys and strands in a resident packed record. |
 | `packed-both` | Visit each position and both words in a resident packed record. |
 
-The batch rows reuse one scanner per k and workload, constructed outside the clock. Compare them to the corresponding fold rows in the same launch. Without `--features simd` the batch rows call the scalar fold, so they also give a control for callback overhead.
+The batch rows share one scanner per k and workload, constructed outside the clock from a k that the compiler does not know. Compare them to the corresponding fold rows in the same launch.
 
 `packed-*` borrows an independently packed image per record. Construction is **outside** those clocks. Compare `build-forward` with `batch` for one complete forward pass starting with ASCII. The `build` row includes destruction; it is repeated under each k label even though the representation does not depend on k. For both-strand rows the checksum includes both words; the preflight checks both orientations at each position before timing.
 

@@ -1,6 +1,6 @@
 # Bitloom
 
-Bitloom is a Rust library for **packed DNA sequences and k-mers**. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
+Bitloom is a Rust library for **packed DNA sequences, k-mers and spaced seeds**. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
 
 ## Rust API
 
@@ -36,13 +36,13 @@ fn main() -> Result<(), Error> {
 
 ## Whole-record scans
 
-Reuse a `DnaKmerScanner` when consuming all hits from multiple ASCII records at the same k. All callbacks visit starts in increasing order and reset at each record. `scan` skips reverse-complement work. `scan_both` returns both words at the same start, once even for a palindrome. `scan_canonical` returns the same key and strand as calling `canonical()` on each forward word.
+A `DnaKmerScanner` visits all hits of a record, ASCII or packed. It holds only k and can be shared. All callbacks visit starts in increasing order and reset at each record. `scan` skips reverse-complement work. `scan_both` returns both words at the same start, once even for a palindrome. `scan_canonical` returns the same key and strand as calling `canonical()` on each forward word.
 
 ```rust
 use bitloom::kmer::{DnaKmerScanner, Error, Strand};
 
 fn main() -> Result<(), Error> {
-    let mut scanner = DnaKmerScanner::new(3)?;
+    let scanner = DnaKmerScanner::new(3)?;
     let mut hits = Vec::new();
     for record in [b"AACN".as_slice(), b"Ngtt"] {
         scanner.scan_canonical(record, |pos, key, strand| {
@@ -54,7 +54,54 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-Enable `features = ["simd"]` on the dependency for block scans. The feature uses `wide` and reserves about 2.5 KiB of inline scratch per scanner. It selects instructions at compile time (AArch64 NEON, x86 SSE2 or WebAssembly SIMD128). There is no runtime CPU probe. Other targets, records shorter than 64 bytes and default builds use the scalar fold. Neither the iterator nor the word format changes. For short-circuiting or resumable processing, prefer `DnaKmers`.
+Enable `features = ["simd"]` on the dependency to use vector instructions through `wide`. They are selected at compile time (AArch64 NEON, x86 SSE2 and later, or WebAssembly SIMD128). There is no runtime CPU probe. `bitloom::backend()` names the choice. Results do not depend on it. For short-circuiting or resumable processing, prefer `DnaKmers`.
+
+Scans are compiled into each caller, so every call adds roughly a second to an optimized build. If k is a constant, create the scanner from it where you scan: the compiler then drops the code for other lengths and needs fewer instructions per word. `CodeScanner::specialize` does the same for a k that is only known at run time, for several more seconds per call. Neither matters if the callback does real work, such as a table lookup.
+
+### Codes, formats and blocks
+
+`CodeScanner` has the same scans with bare `u64` codes. Its codes can follow other conventions: `format::{AcgtMsb, AcgtLsb, ActgMsb, ActgLsb}` select the digits of the bases and which end the first base occupies. `blocks`, `blocks_both` and `blocks_canonical` hand over eight starts at a time as an array, for callbacks that process several words together.
+
+```rust
+use bitloom::format::AcgtLsb;
+use bitloom::kmer::{CodeScanner, Error};
+
+fn main() -> Result<(), Error> {
+    let scanner = CodeScanner::new(3)?;
+    let mut sum = 0;
+    scanner.blocks(b"AACNGTTGCA", |block| {
+        sum += block.hits().map(|(_, code)| code).sum::<u64>();
+    });
+    assert_eq!(sum, 1 + 47 + 62 + 57 + 36);
+
+    let mut first = None;
+    scanner.format::<AcgtLsb>().scan(b"AAC", |_, code| first = Some(code));
+    assert_eq!(first, Some(0b01_00_00));
+    Ok(())
+}
+```
+
+`hash::Mix` and `hash::Identity` are `BuildHasher`s for maps keyed by words or codes.
+
+### Spaced seeds
+
+A mask keeps some positions of each window. `SpacedScanner` applies one or more masks of any span, with up to 32 kept positions each. A break at a skipped position does not remove a hit. The reverse strand applies the same mask to the reverse complement of the window. `scan_canonical` takes a policy for windows where only one strand is valid.
+
+```rust
+use bitloom::spaced::{Error, SpacedScanner, StrandPolicy};
+
+fn main() -> Result<(), Error> {
+    let scanner = SpacedScanner::new(["1101", "111"])?;
+    let mut hits = Vec::new();
+    scanner.scan(b"ACNTG", |pos, mask, code| hits.push((pos, mask, code)));
+    assert_eq!(hits, [(0, 0, 0b00_01_11)]);
+
+    let mut keys = 0;
+    scanner.scan_canonical(b"ACGTG", StrandPolicy::Both, |_, _, _, _| keys += 1);
+    assert_eq!(keys, 2 + 3);
+    Ok(())
+}
+```
 
 ## Reusable DNA records
 
@@ -91,8 +138,9 @@ fn main() -> Result<(), Error> {
 - **Normalization:** Each byte keeps its position. A/C/G/T decode in uppercase. Every other byte becomes one break, decoded as `N`. Neither original case nor the identity of ambiguous or invalid bytes survives. A short decode buffer returns `None` without writing.
 - **Storage:** `ceil(n/4)` payload bytes plus `ceil(n/8)` validity bytes only for records containing breaks, excluding allocation overhead and spare capacity. An all-valid million bases takes 250,000 bytes; with breaks it takes 375,000. `repack` reuses the owner's allocations and retains their capacity. No reverse strand or guard bytes are stored.
 - **Byte layout:** `payload()` stores A/C/G/T as 0/1/2/3 with the first pair in the high bits. Breaks and unused pairs are zero. `validity()` is `None` for all-valid records; otherwise the first position is bit zero, with a set bit for a valid base. Unused flags are zero. Keep the logical length with both planes. `PackedDnaView::from_parts` checks the bit ranges of external slices; it accepts independent starting bits and ignores payload under clear flags. Omitting flags asserts that every position is valid.
-- **Direct scans:** `kmer::scan_packed`, `scan_packed_canonical` and `scan_packed_both` accept a view and k in `1..=32`. They skip exactly the windows containing breaks. They load bounded words directly, without decoding, allocating or constructing a scanner. Slice records separately: packing concatenated data does not mark record boundaries.
-- **Choosing a path:** For one pass over ASCII, start with `DnaKmers` or a reusable scanner. Pack to reduce retained storage, take many subviews or reuse a record across widths. On supported targets, `simd` packs up to 64 bases at once and processes adjacent valid windows in pairs for forward, canonical and both-strand scans. It does not change the stored bytes or callback order. Compare the full workload: a faster reduction need not speed up writing every hit or repay construction.
+- **Direct scans:** `kmer::scan_packed`, `scan_packed_canonical` and `scan_packed_both` accept a view and k in `1..=32`. They skip exactly the windows containing breaks, without decoding or allocating. Every scanner also accepts a view. Slice records separately: packing concatenated data does not mark record boundaries.
+- **Other layouts:** `dna::pack_codes` writes the digits of any `format` into your own buffers, and `PackedDna::from_codes` reads them back.
+- **Choosing a path:** For one pass over ASCII, start with `DnaKmers` or a scanner. Pack to reduce retained storage, take many subviews or reuse a record across widths. If all bases are known to be valid, `PackedDna::encode_trusted` and `Record::Trusted` skip the check. `simd` changes neither the stored bytes nor the order of callbacks. Compare the full workload: a faster reduction need not speed up writing every hit or repay construction.
 
 ## Local development
 
@@ -119,6 +167,6 @@ cargo bench --locked --manifest-path tools/kmer-bench/Cargo.toml --features simd
 
 ## Scope
 
-Packed DNA is usable without seeding or indexing. Further seed families, indexes, exact and approximate search, and candidate discovery are not implemented. Index construction and querying should remain independent of seed selection.
+Packed DNA is usable without seeding or indexing. Other seed families, indexes, exact and approximate search, and candidate discovery are not implemented. Index construction and querying should remain independent of seed selection.
 
 [MIT license](LICENSE)
