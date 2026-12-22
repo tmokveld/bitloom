@@ -141,13 +141,6 @@ impl Masks {
         }
     }
 
-    /// For the loops over the buffer with a constant k.
-    #[inline(always)]
-    fn buffered<const STRANDS: usize>(k: usize, split: bool) -> Self {
-        let whole = matches!(k, 4 | 8 | 16);
-        Self::new::<STRANDS>(k, [split, split && k > 29], split && whole)
-    }
-
     /// With the given ones hidden from the compiler.
     #[inline(always)]
     fn new<const STRANDS: usize>(k: usize, top: [bool; 2], rest: bool) -> Self {
@@ -242,6 +235,7 @@ fn part<F: Format, const PLANES: usize, const STRANDS: usize>(
     masks: Masks,
     visit: &mut impl FnMut(usize, [u64; STRANDS], bool),
 ) {
+    let group = 4 / PLANES;
     for r in 0..STARTS / 4 {
         let mut hits = live >> (4 * r) & 15;
         if hits == 15 {
@@ -252,8 +246,8 @@ fn part<F: Format, const PLANES: usize, const STRANDS: usize>(
             let p = hits.trailing_zeros() as usize;
             let mut codes = [0; STRANDS];
             for s in 0..STRANDS {
-                let bases = word::<F>(tile[s][p * PLANES / 4], r, s == 1);
-                let i = p % (4 / PLANES);
+                let bases = word::<F>(tile[s][p / group], r, s == 1);
+                let i = p % group;
                 let below = if ascending::<F>(s == 1) {
                     i
                 } else {
@@ -364,23 +358,19 @@ pub(crate) fn buffered<F: Format, const STRANDS: usize>(
         starts.div_ceil(STARTS)
     };
     if STRANDS == 1 && cfg!(target_arch = "aarch64") {
-        let masks = |k| Masks::buffered::<STRANDS>(k, split);
         let visit = &mut visit;
         match k {
-            ..30 => chunks::<F, 1, STRANDS>(record, tiles, k, split, Masks::shared(k), visit),
-            30 => chunks::<F, 2, STRANDS>(record, tiles, 30, split, masks(30), visit),
-            31 => chunks::<F, 2, STRANDS>(record, tiles, 31, split, masks(31), visit),
-            _ => chunks::<F, 4, STRANDS>(record, tiles, 32, split, masks(32), visit),
+            ..30 => chunks::<F, 1, STRANDS>(record, tiles, k, split, true, visit),
+            30 => chunks::<F, 2, STRANDS>(record, tiles, 30, split, false, visit),
+            31 => chunks::<F, 2, STRANDS>(record, tiles, 31, split, false, visit),
+            _ => chunks::<F, 4, STRANDS>(record, tiles, 32, split, false, visit),
         }
         return tiles;
     }
-    for_k!(k as K => {
-        let masks = Masks::buffered::<STRANDS>(K, split);
-        match const { 4 / group(K) } {
-            1 => chunks::<F, 1, STRANDS>(record, tiles, K, split, masks, &mut visit),
-            2 => chunks::<F, 2, STRANDS>(record, tiles, K, split, masks, &mut visit),
-            _ => chunks::<F, 4, STRANDS>(record, tiles, K, split, masks, &mut visit),
-        }
+    for_k!(k as K => match const { 4 / group(K) } {
+        1 => chunks::<F, 1, STRANDS>(record, tiles, K, split, false, &mut visit),
+        2 => chunks::<F, 2, STRANDS>(record, tiles, K, split, false, &mut visit),
+        _ => chunks::<F, 4, STRANDS>(record, tiles, K, split, false, &mut visit),
     });
     tiles
 }
@@ -434,20 +424,28 @@ impl<const PLANES: usize, const STRANDS: usize> Chunk<PLANES, STRANDS> {
     }
 }
 
-/// Visit the starts of the first `tiles` tiles.
+/// Visit the starts of the first `tiles` tiles. `common` is for a loop that
+/// more than one k uses.
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn chunks<F: Format, const PLANES: usize, const STRANDS: usize>(
     record: Record<'_>,
     tiles: usize,
     k: usize,
     split: bool,
-    masks: Masks,
+    common: bool,
     visit: &mut impl FnMut(usize, [u64; STRANDS], bool),
 ) {
     let mut chunk = Chunk::<PLANES, STRANDS>::EMPTY;
     let mut shared = None;
     // See `tiles` for the copy.
     let own = record;
+    let masks = if common {
+        Masks::shared(k)
+    } else {
+        // Compilers make other loops for x86-64 if the masks are an argument.
+        let whole = split && matches!(k, 4 | 8 | 16);
+        Masks::new::<STRANDS>(k, [split, split && k > 29], whole)
+    };
     if STRANDS == 1 && cfg!(target_arch = "x86_64") {
         // Compilers turn the four codes of a row into one vector operation
         // in the loop for packed bases, but not in `full`.
