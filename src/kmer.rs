@@ -71,6 +71,7 @@ pub enum Strand {
     Palindrome,
 }
 
+#[inline]
 fn checked_k(k: usize) -> Result<u8, Error> {
     if (1..=DnaKmer::MAX_K).contains(&k) {
         Ok(k as u8)

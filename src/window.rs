@@ -2,9 +2,11 @@
 //!
 //! Loads begin at every fourth base, where a byte of packed bases begins.
 //! One unaligned 64-bit load covers the windows at all four starts from
-//! there if they have at most 29 bases. A shift and a mask, constant for
-//! each k, then give the code. Wider windows read two or four copies of the
-//! bases, each moved ahead for its own starts.
+//! there if they have at most 29 bases. One shift brings the last of them
+//! to the bottom of the word. A constant shift and a mask then give each
+//! code, so that a scan needs no loop of its own for each k. Wider windows
+//! read two or four copies of the bases, each moved ahead for its own
+//! starts.
 //!
 //! No window needs a reverse complement or conversion of its own. Each
 //! strand and format has its own copy of the bases, made byte by byte: a
@@ -125,13 +127,60 @@ impl<const PLANES: usize, const STRANDS: usize> Chunk<PLANES, STRANDS> {
         shared
     }
 
-    /// The windows at the 32 starts of tile `t`.
+    /// The windows of `width` at the 32 starts of tile `t`.
     #[inline(always)]
-    fn tile<'a>(&'a self, shared: Option<&'a [u8; BYTES]>, t: usize) -> Tile<'a, PLANES, STRANDS> {
+    fn tile<'a>(
+        &'a self,
+        shared: Option<&'a [u8; BYTES]>,
+        width: Width,
+        t: usize,
+    ) -> Tile<'a, PLANES, STRANDS> {
         Tile {
             strands: &self.strands,
             native: shared.unwrap_or(&self.bases.bytes),
+            width,
             at: 8 * (t % TILES),
+        }
+    }
+}
+
+/// What it takes to cut windows of k bases from a load.
+///
+/// If k is a constant, the code at the top of a load needs a shift alone.
+/// Compilers fold that into the addition of a sum, which then takes longer
+/// than with a mask. With `split`, values that they do not know prevent it.
+#[derive(Clone, Copy)]
+struct Width {
+    /// Keeps k digits.
+    mask: u64,
+    /// The same for the first and last window of a load.
+    first: u64,
+    last: u64,
+    /// Bits below the last window of a big-endian load.
+    spare: u32,
+}
+
+impl Width {
+    /// For loads that cover the windows at `group` starts.
+    #[inline(always)]
+    fn new(k: usize, group: usize, split: bool) -> Self {
+        use core::hint::black_box;
+        let mask = u64::MAX >> (64 - 2 * k);
+        let spare = 2 * (33 - k - group) as u32;
+        let split = split && k < 32;
+        Self {
+            mask,
+            first: if split { black_box(mask) } else { mask },
+            last: if split && k + group == 33 {
+                black_box(mask)
+            } else {
+                mask
+            },
+            spare: if split && group == 1 {
+                black_box(spare)
+            } else {
+                spare
+            },
         }
     }
 }
@@ -146,6 +195,7 @@ impl<const PLANES: usize, const STRANDS: usize> Chunk<PLANES, STRANDS> {
 pub(crate) struct Tile<'a, const PLANES: usize, const STRANDS: usize> {
     strands: &'a [[[u8; BYTES]; PLANES]; STRANDS],
     native: &'a [u8; BYTES],
+    width: Width,
     /// The byte of the first start, a multiple of eight.
     at: usize,
 }
@@ -162,91 +212,78 @@ impl<const PLANES: usize, const STRANDS: usize> Tile<'_, PLANES, STRANDS> {
         plane[self.at + row..].first_chunk().unwrap()
     }
 
-    /// The bases from start `4 * (row + p / PLANES)` on one strand.
+    /// Starts that one load covers.
+    const GROUP: usize = 4 / PLANES;
+
+    /// The bases from start `4 * (row + p / PLANES)` on one strand. The
+    /// first or last window of the load, by its order, is at the bottom.
     #[inline(always)]
     fn word<F: Format>(&self, strand: usize, p: usize, row: usize) -> u64 {
         let bytes = *self.load::<F, 8>(strand, p, row);
         if ascending::<F>(strand == 1) {
             u64::from_le_bytes(bytes)
         } else {
-            u64::from_be_bytes(bytes)
+            u64::from_be_bytes(bytes) >> (self.width.spare & 63)
         }
     }
 
-    /// The code of `k` bases at start `4 * row + phase` on each strand.
-    /// `mask` keeps `k` digits.
+    /// The code at start `i` of a load.
     #[inline(always)]
-    pub(crate) fn code<F: Format>(
-        &self,
-        k: usize,
-        mask: u64,
-        row: usize,
-        phase: usize,
-    ) -> [u64; STRANDS] {
-        let group = 4 / PLANES;
+    fn cut<F: Format>(&self, word: u64, strand: usize, i: usize) -> u64 {
+        let (below, mask) = if ascending::<F>(strand == 1) {
+            let last = i == Self::GROUP - 1;
+            (
+                i,
+                if last {
+                    self.width.last
+                } else {
+                    self.width.mask
+                },
+            )
+        } else {
+            let first = i == 0;
+            let mask = if first {
+                self.width.first
+            } else {
+                self.width.mask
+            };
+            (Self::GROUP - 1 - i, mask)
+        };
+        word >> (2 * below) & mask
+    }
+
+    /// The code at start `4 * row + phase` on each strand.
+    #[inline(always)]
+    pub(crate) fn code<F: Format>(&self, row: usize, phase: usize) -> [u64; STRANDS] {
         let mut codes = [0; STRANDS];
         let mut strand = 0;
         while strand < STRANDS {
-            let word = self.word::<F>(strand, phase / group, row);
-            codes[strand] = cut::<F>(word, strand == 1, k, mask, phase % group);
+            let word = self.word::<F>(strand, phase / Self::GROUP, row);
+            codes[strand] = self.cut::<F>(word, strand, phase % Self::GROUP);
             strand += 1;
         }
         codes
     }
 
-    /// The codes of `k` bases at the starts `4 * row..` on each strand, for
-    /// one row after the other. `next` passes from each row to the next.
-    ///
-    /// The first code of a big-endian load is at its top. For up to 28 bases
-    /// the load before has it too, in a better place, see [`mask`].
+    /// The codes at the starts `4 * row..` on each strand.
     #[inline(always)]
-    pub(crate) fn row<F: Format>(
-        &self,
-        k: usize,
-        mask: u64,
-        row: usize,
-        next: &mut [u64; STRANDS],
-    ) -> [[u64; STRANDS]; 4] {
-        let group = 4 / PLANES;
+    pub(crate) fn row<F: Format>(&self, row: usize) -> [[u64; STRANDS]; 4] {
         let mut codes = [[0; STRANDS]; 4];
         let mut strand = 0;
         while strand < STRANDS {
-            let reverse = strand == 1;
             let mut p = 0;
             while p < PLANES {
                 let word = self.word::<F>(strand, p, row);
-                let mut j = 0;
-                while j < group {
-                    codes[group * p + j][strand] = cut::<F>(word, reverse, k, mask, j);
-                    j += 1;
-                }
-                if k <= 28 && !ascending::<F>(reverse) {
-                    if row > 0 {
-                        codes[0][strand] = next[strand];
-                    }
-                    next[strand] = cut::<F>(word, reverse, k, mask, 4);
+                let mut i = 0;
+                while i < Self::GROUP {
+                    codes[Self::GROUP * p + i][strand] = self.cut::<F>(word, strand, i);
+                    i += 1;
                 }
                 p += 1;
             }
             strand += 1;
         }
         codes
-    }
-}
-
-/// The code of `k` bases after the first `skip` bases of a load.
-#[inline(always)]
-fn cut<F: Format>(word: u64, reverse: bool, k: usize, mask: u64, skip: usize) -> u64 {
-    let below = if ascending::<F>(reverse) {
-        skip
-    } else {
-        32 - k - skip
-    };
-    let digits = word >> (2 * below);
-    if below + k == 32 {
-        digits & mask
-    } else {
-        digits & u64::MAX >> (64 - 2 * k)
     }
 }
 
@@ -259,12 +296,7 @@ pub(crate) const BLOCK_PLANES: usize = 2;
 impl<const PLANES: usize, const STRANDS: usize> Tile<'_, PLANES, STRANDS> {
     /// The codes at the eight starts from `8 * group` on each strand.
     #[inline(always)]
-    pub(crate) fn block<F: Format>(
-        &self,
-        k: usize,
-        mask: u64,
-        group: usize,
-    ) -> [[u64; LANES]; STRANDS] {
+    pub(crate) fn block<F: Format>(&self, group: usize) -> [[u64; LANES]; STRANDS] {
         let mut out = [[0; LANES]; STRANDS];
         #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
         if PLANES == 4 {
@@ -280,29 +312,24 @@ impl<const PLANES: usize, const STRANDS: usize> Tile<'_, PLANES, STRANDS> {
                     // `splat` has a loop, which can become a library call.
                     let pair = |x| wide::u64x2::from_array([x, x]);
                     let codes = if ascending::<F>(strand == 1) {
-                        lanes::columns::<false>(planes, row) & pair(u64::MAX >> (64 - 2 * k))
-                    } else if k == 32 {
-                        lanes::columns::<true>(planes, row)
+                        lanes::columns::<false>(planes, row) & pair(self.width.mask)
                     } else {
-                        // Also unknown to the compiler, see [`mask`].
-                        let shift = u64::from(mask.leading_zeros());
-                        lanes::columns::<true>(planes, row) >> pair(shift)
+                        lanes::columns::<true>(planes, row) >> pair(self.width.spare.into())
                     };
                     *out = codes.to_array();
                 }
             }
             return out;
         }
-        let per_load = 4 / PLANES;
         let mut strand = 0;
         while strand < STRANDS {
             let mut load = 0;
             while load < 2 * PLANES {
                 let word = self.word::<F>(strand, load % PLANES, 2 * group + load / PLANES);
-                let mut j = 0;
-                while j < per_load {
-                    out[strand][per_load * load + j] = cut::<F>(word, strand == 1, k, mask, j);
-                    j += 1;
+                let mut i = 0;
+                while i < Self::GROUP {
+                    out[strand][Self::GROUP * load + i] = self.cut::<F>(word, strand, i);
+                    i += 1;
                 }
                 load += 1;
             }
@@ -312,16 +339,9 @@ impl<const PLANES: usize, const STRANDS: usize> Tile<'_, PLANES, STRANDS> {
     }
 }
 
-/// The mask of `k` digits, but unknown to the compiler. A code at the
-/// top of its load needs a shift alone. Compilers fold that into the next
-/// operation, which costs a sum more than the mask does.
-#[inline(always)]
-pub(crate) fn mask(k: usize) -> u64 {
-    core::hint::black_box(u64::MAX >> (64 - 2 * k))
-}
-
 /// Visit every tile of a record with a hit: its first start, the starts
-/// with a hit and the windows of `k` bases there.
+/// with a hit and the windows of `k` bases there. `split` helps callers that
+/// add codes, see [`Width`].
 ///
 /// There are two calls of `visit`, so that callers are compiled into the
 /// loops. Whole tiles of a record without breaks have their own, in which
@@ -330,6 +350,7 @@ pub(crate) fn mask(k: usize) -> u64 {
 pub(crate) fn tiles<F: Format, const PLANES: usize, const STRANDS: usize>(
     record: Record<'_>,
     k: usize,
+    split: bool,
     mut visit: impl FnMut(usize, u32, Tile<'_, PLANES, STRANDS>),
 ) {
     let starts = (record.len() + 1).saturating_sub(k);
@@ -339,13 +360,14 @@ pub(crate) fn tiles<F: Format, const PLANES: usize, const STRANDS: usize>(
     }
     let clean = record.is_clean();
     let whole = if clean { starts / STARTS } else { 0 };
+    let width = Width::new(k, 4 / PLANES, split);
     let mut chunk = Chunk::<PLANES, STRANDS>::EMPTY;
     let mut shared = None;
     for i in 0..whole {
         if i.is_multiple_of(TILES) {
             shared = chunk.fill::<F>(record, STARTS * i, k, count - i);
         }
-        visit(STARTS * i, u32::MAX, chunk.tile(shared, i));
+        visit(STARTS * i, u32::MAX, chunk.tile(shared, width, i));
     }
     for i in whole..count {
         if i.is_multiple_of(TILES) {
@@ -357,7 +379,7 @@ pub(crate) fn tiles<F: Format, const PLANES: usize, const STRANDS: usize>(
             chunk.live[i % TILES]
         };
         if live != 0 {
-            visit(STARTS * i, live, chunk.tile(shared, i));
+            visit(STARTS * i, live, chunk.tile(shared, width, i));
         }
     }
 }

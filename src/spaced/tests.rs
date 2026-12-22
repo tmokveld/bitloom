@@ -173,6 +173,10 @@ fn sets_with_mixed_spans_duplicates_and_many_masks() {
         (16, 40),
         (17, 32),
         (21, 70),
+        // Around the 64 masks whose hits share a word.
+        (64, 31),
+        (65, 31),
+        (130, 12),
     ] {
         let mut masks: Vec<String> = Vec::new();
         for i in 0..count {

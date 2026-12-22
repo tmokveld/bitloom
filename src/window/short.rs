@@ -1,67 +1,101 @@
-//! Short records, tile by tile from registers.
+//! Short records, tile by tile.
 //!
-//! A buffer would cost more to set up than these scans take. Here 64 bases
-//! are one integer, aligned once per tile for k. The code at each start is
-//! then at a position that does not depend on k, so one loop serves all.
+//! A buffer for many tiles would cost more to set up than these scans take.
+//! Here the 64 bases of a tile are one integer. Shifted once for k, so that
+//! windows end where a byte does, they need shifts that do not depend on k.
+//! One loop then serves all k.
 
 use super::{STARTS, ascending, low, runs};
 use crate::dna::{PackedDnaView, Record, pack, pack_tail};
 use crate::format::{Encoding, Format};
 
-/// Most starts of a short record. Above about this many, the loops for each
-/// k make up for their buffer.
+/// Most starts of a short record. Above about this many, the loops over
+/// whole chunks make up for their buffer.
 pub(crate) const SHORT: usize = 5 * STARTS;
 
-/// The windows of k bases at 32 starts on each strand.
+/// The windows of k bases at 32 starts on each strand. As for a
+/// [`super::Tile`], each of `COPIES` serves as many starts of every four as
+/// the windows leave room for.
 #[derive(Clone, Copy)]
-pub(crate) struct Aligned<const STRANDS: usize> {
-    strands: [u128; STRANDS],
+pub(crate) struct Aligned<const COPIES: usize, const STRANDS: usize> {
+    /// Digits as little-endian bytes, to load a word from any of them.
+    strands: [[[u8; 16]; COPIES]; STRANDS],
     mask: u64,
 }
 
-impl<const STRANDS: usize> Aligned<STRANDS> {
+impl<const COPIES: usize, const STRANDS: usize> Aligned<COPIES, STRANDS> {
+    /// Starts per copy and load.
+    const GROUP: usize = 4 / COPIES;
+
     #[inline(always)]
     fn new<F: Format>(digits: u128, k: usize) -> Self {
-        let mut strands = [0; STRANDS];
-        for (out, reverse) in strands.iter_mut().zip([false, true]) {
+        let mut strands = [[[0; 16]; COPIES]; STRANDS];
+        for (copies, reverse) in strands.iter_mut().zip([false, true]) {
             // Complement while the digits are native, where it is a NOT.
             let digits = if reverse { !digits } else { digits };
             let digits = match F::ENCODING {
                 Encoding::Acgt => digits,
                 Encoding::Actg => digits ^ (digits >> 1 & (u128::MAX / 3)),
             };
-            *out = if ascending::<F>(reverse) {
-                // The first base low.
+            if ascending::<F>(reverse) {
+                // The first base low, and the first window of a group.
                 let bits = digits.reverse_bits();
-                (bits & (u128::MAX / 3)) << 1 | (bits >> 1 & (u128::MAX / 3))
+                let digits = (bits & (u128::MAX / 3)) << 1 | (bits >> 1 & (u128::MAX / 3));
+                for (p, out) in copies.iter_mut().enumerate() {
+                    *out = (digits >> (2 * Self::GROUP * p)).to_le_bytes();
+                }
             } else {
-                // The last base of the window at start 32 low.
-                digits >> (64 - 2 * k)
-            };
+                // The last base low of the last window of a group.
+                for (p, out) in copies.iter_mut().enumerate() {
+                    let end = k + Self::GROUP * p + Self::GROUP - 1;
+                    let digits = if end <= 32 {
+                        digits >> (64 - 2 * end)
+                    } else {
+                        digits << (2 * end - 64)
+                    };
+                    *out = digits.to_le_bytes();
+                }
+            }
         }
         let mask = u64::MAX >> (64 - 2 * k);
         Self { strands, mask }
     }
 
-    /// The codes at the starts `4 * row..`. As for a [`super::Tile`], each
-    /// of `WORDS` words serves as many of them as the windows leave room for.
+    /// The codes at the starts `4 * row..`, for `row < 8`.
     #[inline(always)]
-    pub(crate) fn row<F: Format, const WORDS: usize>(&self, row: usize) -> [[u64; STRANDS]; 4] {
-        let group = 4 / WORDS;
+    pub(crate) fn row<F: Format>(&self, row: usize) -> [[u64; STRANDS]; 4] {
         let mut codes = [[0; STRANDS]; 4];
+        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+        if STRANDS == 1 && COPIES == 2 {
+            // Two codes at a time from the same load.
+            let up = ascending::<F>(false);
+            for i in 0..2 {
+                let bytes = &self.strands[0][2 * i / Self::GROUP][if up { row } else { 8 - row }..];
+                let word = u64::from_le_bytes(*bytes.first_chunk().unwrap());
+                let first = 2 * i % Self::GROUP;
+                let shifts = if up {
+                    [first, first + 1]
+                } else {
+                    [Self::GROUP - 1 - first, Self::GROUP - 2 - first]
+                };
+                let pair = |x: [u64; 2]| wide::u64x2::from_array(x);
+                let shifts = pair(shifts.map(|x| 2 * x as u64));
+                let both = (pair([word, word]) >> shifts & pair([self.mask, self.mask])).to_array();
+                codes[2 * i][0] = both[0];
+                codes[2 * i + 1][0] = both[1];
+            }
+            return codes;
+        }
         let mut strand = 0;
         while strand < STRANDS {
-            let digits = self.strands[strand];
+            let up = ascending::<F>(strand == 1);
             let mut j = 0;
             while j < 4 {
-                // The window in the low digits, and the distance to this one.
-                let (first, last) = (j / group * group, j / group * group + group - 1);
-                let (low, above) = if ascending::<F>(strand == 1) {
-                    (digits >> (2 * (4 * row + first)), j - first)
-                } else {
-                    (digits >> (64 - 2 * (4 * row + last)), last - j)
-                };
-                codes[j][strand] = low as u64 >> (2 * above) & self.mask;
+                let (p, i) = (j / Self::GROUP, j % Self::GROUP);
+                let bytes = &self.strands[strand][p][if up { row } else { 8 - row }..];
+                let word = u64::from_le_bytes(*bytes.first_chunk().unwrap());
+                let above = if up { i } else { Self::GROUP - 1 - i };
+                codes[j][strand] = word >> (2 * above) & self.mask;
                 j += 1;
             }
             strand += 1;
@@ -72,10 +106,10 @@ impl<const STRANDS: usize> Aligned<STRANDS> {
 
 /// The same as [`super::tiles`], for a record with at most [`SHORT`] starts.
 #[inline(always)]
-pub(crate) fn short<F: Format, const STRANDS: usize>(
+pub(crate) fn short<F: Format, const COPIES: usize, const STRANDS: usize>(
     record: Record<'_>,
     k: usize,
-    mut visit: impl FnMut(usize, u32, Aligned<STRANDS>),
+    mut visit: impl FnMut(usize, u32, Aligned<COPIES, STRANDS>),
 ) {
     let starts = (record.len() + 1).saturating_sub(k);
     let clean = record.is_clean();

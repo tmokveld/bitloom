@@ -131,6 +131,31 @@ fn buffers_meet_without_a_seam() {
 }
 
 #[test]
+fn a_constant_k_changes_nothing() {
+    // Long enough for whole and partial tiles, and a short record.
+    let mut draw = oracle::random(0x9b05_688c);
+    let text = oracle::record(&mut draw, 3 * SHORT, 97);
+    for text in [&text[..], &text[..SHORT / 2]] {
+        for k in 1..=32 {
+            let scanner = CodeScanner::new(k).unwrap();
+            let mut got = Vec::new();
+            scanner.specialize(
+                #[inline(always)]
+                |scanner| {
+                    assert_eq!(scanner.k(), k);
+                    scanner.scan_both(
+                        text,
+                        #[inline(never)]
+                        |i, f, r| got.push((i, f, r)),
+                    );
+                },
+            );
+            assert_eq!(got, expected::<AcgtMsb>(text, k), "k={k}");
+        }
+    }
+}
+
+#[test]
 fn one_break_at_every_offset() {
     let mut draw = oracle::random(0x510e_527f);
     let short = oracle::record(&mut draw, 131, 0);

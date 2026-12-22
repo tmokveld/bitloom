@@ -17,7 +17,7 @@ use crate::dna::PackedDnaView;
 /// assert_eq!(hits, [(0, 1), (3, 11)]);
 /// # Ok::<(), bitloom::kmer::Error>(())
 /// ```
-#[inline]
+#[inline(always)]
 pub fn scan_packed(
     view: PackedDnaView<'_>,
     k: usize,
@@ -33,7 +33,7 @@ pub fn scan_packed(
 ///
 /// # Errors
 /// Returns [`Error::InvalidLength`] before scanning if `k` is outside `1..=32`.
-#[inline]
+#[inline(always)]
 pub fn scan_packed_both(
     view: PackedDnaView<'_>,
     k: usize,
@@ -48,7 +48,7 @@ pub fn scan_packed_both(
 ///
 /// # Errors
 /// Returns [`Error::InvalidLength`] before scanning if `k` is outside `1..=32`.
-#[inline]
+#[inline(always)]
 pub fn scan_packed_canonical(
     view: PackedDnaView<'_>,
     k: usize,

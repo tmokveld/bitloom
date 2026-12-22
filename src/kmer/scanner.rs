@@ -56,10 +56,13 @@ impl DnaKmerScanner {
 
     /// Visit every valid `(start, word)` in increasing order, including
     /// overlapping and repeated words. Does not compute reverse complements.
-    #[inline]
+    #[inline(always)]
     pub fn scan<'a>(&self, record: impl Into<Record<'a>>, mut visit: impl FnMut(usize, DnaKmer)) {
-        self.codes
-            .scan(record, |pos, bits| visit(pos, self.word(bits)));
+        self.codes.scan(
+            record,
+            #[inline(always)]
+            |pos, bits| visit(pos, self.word(bits)),
+        );
     }
 
     /// Visit `(start, key, strand)` in the same order as [`scan`](Self::scan).
@@ -76,28 +79,36 @@ impl DnaKmerScanner {
     ///                   (4, 12, Strand::Palindrome), (5, 3, Strand::Palindrome)]);
     /// # Ok::<(), bitloom::kmer::Error>(())
     /// ```
-    #[inline]
+    #[inline(always)]
     pub fn scan_canonical<'a>(
         &self,
         record: impl Into<Record<'a>>,
         mut visit: impl FnMut(usize, DnaKmer, Strand),
     ) {
-        self.codes.scan_canonical(record, |pos, bits, strand| {
-            visit(pos, self.word(bits), strand);
-        });
+        self.codes.scan_canonical(
+            record,
+            #[inline(always)]
+            |pos, bits, strand| {
+                visit(pos, self.word(bits), strand);
+            },
+        );
     }
 
     /// Visit `(start, forward, reverse_complement)` for the same windows as
     /// [`scan`](Self::scan). Both orientations have the same start in the
     /// input. A palindrome produces one call with equal words.
-    #[inline]
+    #[inline(always)]
     pub fn scan_both<'a>(
         &self,
         record: impl Into<Record<'a>>,
         mut visit: impl FnMut(usize, DnaKmer, DnaKmer),
     ) {
-        self.codes.scan_both(record, |pos, forward, reverse| {
-            visit(pos, self.word(forward), self.word(reverse));
-        });
+        self.codes.scan_both(
+            record,
+            #[inline(always)]
+            |pos, forward, reverse| {
+                visit(pos, self.word(forward), self.word(reverse));
+            },
+        );
     }
 }
