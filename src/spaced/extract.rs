@@ -314,12 +314,15 @@ fn one<F: Format, const STRANDS: usize, const ALL: bool>(
                 let live = live.map(|live| (live >> (STARTS * t)) as u32);
                 let start = start + STARTS * t;
                 if live == [u32::MAX; STRANDS] {
+                    // One index for all rows, since every instruction counts here.
+                    let mut start = start;
                     for row in 0..STARTS / 4 {
                         for p in 0..4 {
                             let window = at::<F, STRANDS>(windows, 8 * t + row, p);
                             let codes = codes(window, &digits);
-                            visit(start + 4 * row + p, 0, codes, [true; STRANDS]);
+                            visit(start + p, 0, codes, [true; STRANDS]);
                         }
+                        start += 4;
                     }
                     continue;
                 }
@@ -348,25 +351,24 @@ fn set<F: Format, const STRANDS: usize, const ALL: bool>(
     visit: &mut impl FnMut(usize, usize, [u64; STRANDS], [bool; STRANDS]),
 ) {
     if tile.is_full() {
-        // A loop for each length of the rest, since a counter for it would take
-        // long compared to the codes of a few masks. So would the numbers of these
-        // masks if they were not constants.
+        // A loop for each length of a small set or of the rest, since a counter for
+        // it would take long compared to the codes of a few masks.
         return match masks.len() {
-            2 => full::<F, STRANDS, 2, false>(masks, tile, visit),
-            3 => full::<F, STRANDS, 3, false>(masks, tile, visit),
-            4 => full::<F, STRANDS, 4, false>(masks, tile, visit),
-            5 => full::<F, STRANDS, 5, false>(masks, tile, visit),
-            6 => full::<F, STRANDS, 6, false>(masks, tile, visit),
-            7 => full::<F, STRANDS, 7, false>(masks, tile, visit),
+            2 => few::<F, STRANDS, 2>(masks, tile, visit),
+            3 => few::<F, STRANDS, 3>(masks, tile, visit),
+            4 => few::<F, STRANDS, 4>(masks, tile, visit),
+            5 => few::<F, STRANDS, 5>(masks, tile, visit),
+            6 => few::<F, STRANDS, 6>(masks, tile, visit),
+            7 => few::<F, STRANDS, 7>(masks, tile, visit),
             count => match count % 8 {
-                0 => full::<F, STRANDS, 0, true>(masks, tile, visit),
-                1 => full::<F, STRANDS, 1, true>(masks, tile, visit),
-                2 => full::<F, STRANDS, 2, true>(masks, tile, visit),
-                3 => full::<F, STRANDS, 3, true>(masks, tile, visit),
-                4 => full::<F, STRANDS, 4, true>(masks, tile, visit),
-                5 => full::<F, STRANDS, 5, true>(masks, tile, visit),
-                6 => full::<F, STRANDS, 6, true>(masks, tile, visit),
-                _ => full::<F, STRANDS, 7, true>(masks, tile, visit),
+                0 => full::<F, STRANDS, 0>(masks, tile, visit),
+                1 => full::<F, STRANDS, 1>(masks, tile, visit),
+                2 => full::<F, STRANDS, 2>(masks, tile, visit),
+                3 => full::<F, STRANDS, 3>(masks, tile, visit),
+                4 => full::<F, STRANDS, 4>(masks, tile, visit),
+                5 => full::<F, STRANDS, 5>(masks, tile, visit),
+                6 => full::<F, STRANDS, 6>(masks, tile, visit),
+                _ => full::<F, STRANDS, 7>(masks, tile, visit),
             },
         };
     }
@@ -385,19 +387,36 @@ fn set<F: Format, const STRANDS: usize, const ALL: bool>(
     }
 }
 
-/// Visit a tile where all masks hit. Their number is `N` with `MORE` unset, or
-/// else `N` more than a multiple of eight.
+/// Visit a tile where all of `N` masks hit.
 #[inline(always)]
-fn full<F: Format, const STRANDS: usize, const N: usize, const MORE: bool>(
+fn few<F: Format, const STRANDS: usize, const N: usize>(
     masks: &[Kept],
     tile: Tile<'_, STRANDS>,
     visit: &mut impl FnMut(usize, usize, [u64; STRANDS], [bool; STRANDS]),
 ) {
-    let (eights, rest) = if MORE {
-        masks.as_chunks::<8>()
-    } else {
-        (&[][..], masks)
-    };
+    // A copy, or else compilers store what the callback adds up after every code,
+    // since that might change a mask for all they know.
+    let digits: [[u64; 2]; N] = core::array::from_fn(|k| masks[k].digits);
+    for row in 0..STARTS / 4 {
+        for p in 0..4 {
+            let window = at::<F, STRANDS>(tile.windows, row, p);
+            for (k, digits) in digits.iter().enumerate() {
+                let codes = codes(window, digits);
+                visit(tile.start + 4 * row + p, k, codes, [true; STRANDS]);
+            }
+        }
+    }
+}
+
+/// Visit a tile where all masks hit. Their number is `N` more than a multiple of
+/// eight. A copy of these masks costs more than it saves.
+#[inline(always)]
+fn full<F: Format, const STRANDS: usize, const N: usize>(
+    masks: &[Kept],
+    tile: Tile<'_, STRANDS>,
+    visit: &mut impl FnMut(usize, usize, [u64; STRANDS], [bool; STRANDS]),
+) {
+    let (eights, rest) = masks.as_chunks::<8>();
     let rest = &rest[..N];
     for row in 0..STARTS / 4 {
         for p in 0..4 {

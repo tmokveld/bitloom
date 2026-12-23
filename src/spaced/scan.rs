@@ -5,7 +5,7 @@ use super::{Error, Mask, StrandPolicy};
 use crate::block::Block;
 use crate::dna::Record;
 use crate::format::{AcgtMsb, Format};
-use crate::kmer::{Strand, choose, gather};
+use crate::kmer::{Strand, choose, choose_once, gather};
 use crate::window::{LANES, Pair};
 use core::marker::PhantomData;
 
@@ -179,7 +179,7 @@ impl<F: Format> SpacedScanner<F> {
                 record,
                 #[inline(always)]
                 |pos, mask, [f, r], _| {
-                    let (code, strand) = choose(f, r, true);
+                    let (code, strand) = choose_once(f, r, true);
                     visit(pos, mask, code, strand);
                 },
             );

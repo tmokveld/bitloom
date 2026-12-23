@@ -99,6 +99,12 @@ pub(crate) fn choose(forward: u64, reverse: u64, tie: bool) -> (u64, Strand) {
         };
         return (forward.min(reverse), strand);
     }
+    choose_once(forward, reverse, tie)
+}
+
+/// [`choose`] for codes that come one at a time.
+#[inline(always)]
+pub(crate) fn choose_once(forward: u64, reverse: u64, tie: bool) -> (u64, Strand) {
     // Both results from one comparison. Compilers do not see that a minimum and
     // `forward > reverse` need the same one, and the loops of a scan are
     // limited by instructions that use its flags.
