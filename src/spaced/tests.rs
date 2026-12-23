@@ -246,6 +246,14 @@ fn sets_of_masks_that_fit_a_word() {
             }
         }
     }
+    // Larger sets go through eight masks at a time and then the rest, which has
+    // its own loop for each length.
+    for count in 10..=16 {
+        let masks: Vec<&str> = masks.iter().copied().cycle().take(count).collect();
+        for breaks in [0, 1] {
+            every_format(&masks, &oracle::record(&mut draw, 130, breaks));
+        }
+    }
     for starts in [1023, 1024, 1025] {
         every_input::<AcgtMsb>(&masks, &oracle::record(&mut draw, starts + 31, 0));
         every_input::<ActgLsb>(&masks, &oracle::record(&mut draw, starts + 31, 3));
