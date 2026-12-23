@@ -5,8 +5,8 @@ use super::{Error, Mask, StrandPolicy};
 use crate::block::Block;
 use crate::dna::Record;
 use crate::format::{AcgtMsb, Format};
-use crate::kmer::{Strand, choose, choose_once, gather};
-use crate::window::{LANES, Pair};
+use crate::kmer::{Strand, choose, choose_once};
+use crate::window::{LANES, least};
 use core::marker::PhantomData;
 
 /// Starts between two moves of the buffer, for masks that are not wider.
@@ -257,7 +257,7 @@ impl<F: Format> SpacedScanner<F> {
                 }
                 // Lanes with one valid strand are not live for `Both`.
                 let codes = if a == b || policy == StrandPolicy::Both {
-                    gather(|i| Pair::read(f, 2 * i).min(Pair::read(r, 2 * i)))
+                    least(f, r)
                 } else {
                     // The code of a dead lane must not win.
                     let code =

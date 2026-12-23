@@ -28,7 +28,7 @@ mod source;
 mod words;
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
 pub(crate) use ahead::{Windows, bases};
-pub(crate) use lanes::Pair;
+pub(crate) use lanes::least;
 pub(crate) use short::{Aligned, SHORT, short};
 use source::Bases;
 pub(crate) use source::block;
@@ -292,6 +292,24 @@ impl<const PLANES: usize, const STRANDS: usize> Tile<'_, PLANES, STRANDS> {
                     };
                     *out = codes.to_array();
                 }
+            }
+            return out;
+        }
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
+        if PLANES == 2 {
+            let mut strand = 0;
+            while strand < STRANDS {
+                let planes = [
+                    self.load::<F, 16>(strand, 0, 2 * group),
+                    self.load::<F, 16>(strand, 1, 2 * group),
+                ];
+                let (mask, spare) = (self.width.mask, self.width.spare);
+                out[strand] = if ascending::<F>(strand == 1) {
+                    lanes::eight::<false>(planes, mask, 0)
+                } else {
+                    lanes::eight::<true>(planes, mask, spare)
+                };
+                strand += 1;
             }
             return out;
         }

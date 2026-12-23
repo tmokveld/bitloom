@@ -2,7 +2,7 @@ use super::{Error, Strand, checked_k, choose};
 use crate::block::Block;
 use crate::dna::Record;
 use crate::format::{AcgtMsb, Format};
-use crate::window::{self, Aligned, BLOCK_PLANES, LANES, Pair, SHORT, STARTS, Tile, short, tiles};
+use crate::window::{self, Aligned, BLOCK_PLANES, LANES, SHORT, STARTS, Tile, short, tiles};
 use core::marker::PhantomData;
 
 // The scans are always inlined. Otherwise they are too large for it, which
@@ -217,9 +217,7 @@ impl<F: Format> CodeScanner<F> {
             false,
             #[inline(always)]
             |[forward, reverse]| {
-                let codes = gather(|i| {
-                    Pair::read(&forward.codes, 2 * i).min(Pair::read(&reverse.codes, 2 * i))
-                });
+                let codes = window::least(&forward.codes, &reverse.codes);
                 visit(&Block { codes, ..forward });
             },
         );
@@ -448,14 +446,4 @@ fn group<F: Format, const PLANES: usize, const STRANDS: usize>(
         block.codes = codes;
     }
     blocks
-}
-
-/// Four pairs as one array.
-#[inline(always)]
-pub(crate) fn gather(pair: impl Fn(usize) -> Pair) -> [u64; LANES] {
-    let mut codes = [0; LANES];
-    for (i, out) in codes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        *out = pair(i).get();
-    }
-    codes
 }

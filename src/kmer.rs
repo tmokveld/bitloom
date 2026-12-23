@@ -17,7 +17,6 @@ mod packed;
 mod scanner;
 pub use crate::block::Block;
 pub use codes::CodeScanner;
-pub(crate) use codes::gather;
 pub use packed::{scan_packed, scan_packed_both, scan_packed_canonical};
 pub use scanner::DnaKmerScanner;
 
