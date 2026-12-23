@@ -28,11 +28,13 @@ jobs:
       - run: cargo clippy --locked --all-targets --features simd -- -D warnings
       - run: cargo doc --locked --no-deps --features simd
       - run: cargo package --locked
-      - name: Check the benchmark
+      - name: Check the benchmarks
         run: |
           cargo fmt --manifest-path tools/kmer-bench/Cargo.toml -- --check
           cargo clippy --locked --manifest-path tools/kmer-bench/Cargo.toml --all-targets -- -D warnings
-          python3 -m py_compile tools/kmer-bench/compare.py
+          cargo fmt --manifest-path tools/fisk-bench/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path tools/fisk-bench/Cargo.toml --features simd -- -D warnings
+          python3 -m py_compile tools/kmer-bench/compare.py tools/fisk-bench/run.py
 
   test:
     strategy:

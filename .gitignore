@@ -8,4 +8,5 @@
 *.pfx
 /target/
 /tools/kmer-bench/target/
+/tools/fisk-bench/target/
 .DS_Store

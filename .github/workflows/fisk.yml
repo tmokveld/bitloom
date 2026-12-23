@@ -1,0 +1,52 @@
+name: FISK comparison
+
+# Time this revision against FISK (https://github.com/lczech/fisk) on shared
+# runners. Started by hand. The report is in the job summary. A job fails if
+# the results of the two libraries differ, never because of a speed.
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Also time this revision of Bitloom
+        default: ''
+      machines:
+        description: One job each. Jobs of one kind may get different CPUs
+        default: '["x86-64 1", "x86-64 2", "x86-64 3", "x86-64 4", "arm64 1"]'
+      laps:
+        description: Launches of every program
+        default: '7'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ fromJSON(inputs.machines) }}
+    name: ${{ matrix.machine }}
+    runs-on: ${{ startsWith(matrix.machine, 'arm64') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 150
+    env:
+      BASE: ${{ inputs.base }}
+      LAPS: ${{ inputs.laps }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare with FISK
+        shell: bash
+        run: |
+          mkdir -p results
+          { rustc -Vv; g++-14 --version; clang++-18 --version; lscpu; } | tee results/machine.txt
+          # Everything is built here, for this CPU. FISK gets two compilers.
+          python3 tools/fisk-bench/run.py --cxx g++-14 clang++-18 --pin 2 --laps "$LAPS" \
+            ${BASE:+--base "$BASE"} --save results | tee results/report.md
+          { echo "**$(sed -n 's/^Model name: *//p' results/machine.txt | head -1)**"; echo; cat results/report.md; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: fisk ${{ matrix.machine }}
+          path: results/

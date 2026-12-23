@@ -1,0 +1,22 @@
+[package]
+name = "bitloom-fisk-bench"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.91.1"
+publish = false
+
+[workspace]
+
+[features]
+simd = ["bitloom/simd"]
+runtime-k = []
+# Time only blocks, and read them 32 bytes at a time even with AVX-512.
+halves = []
+
+[dependencies]
+bitloom = { path = "../.." }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
