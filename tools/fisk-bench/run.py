@@ -21,8 +21,8 @@ FISK_REV = "151f29b8700b2bec8cd892099f5d12f2575f2d84"
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 p.add_argument("--input", nargs="+", default=["uniform", "mixed"], choices=["uniform", "mixed"],
                help="ACGT only, or half in lowercase with one break in 128 bases")
-p.add_argument("--group", nargs="+", default=["kmers", "one", "set", "other"])
-p.add_argument("--filter", default="", help="only cases that contain this text")
+p.add_argument("--group", nargs="+", default=["kmers", "one", "set", "other"], choices=["kmers", "one", "set", "other"])
+p.add_argument("--filter", default="", help="only cases that contain this text. Like --group it saves compiling the others")
 p.add_argument("--laps", type=int, default=3, help="launches of every program")
 p.add_argument("--rounds", default="5", help="samples per launch")
 p.add_argument("--sample", default="1000", help="shortest sample in microseconds")
@@ -34,6 +34,7 @@ p.add_argument("--base", help="also time this revision of Bitloom")
 p.add_argument("--pin", help="run on this core (Linux)")
 p.add_argument("--save", help="directory for the rates of every lap")
 a = p.parse_args()
+START = time.monotonic()
 
 
 def run(*command, **kw):
@@ -54,8 +55,16 @@ def fetch():
     return src
 
 
+def needed(group, tag, sink, form):
+    """Whether any case of a unit is wanted, by the names that it gives them."""
+    families = [f"k{k}{tag}" for k in (21, 31)] if group == "kmers" else [group + tag]
+    parts = (families, ("forward", "both", "canonical"), [("ascii.checked", "ascii.trusted", "packed.checked", "packed.trusted")[form]],
+             ("word", "block"), [("sum", "barrier", "write")[sink]])
+    return group in a.group and any(a.filter in ".".join(case) for case in itertools.product(*parts))
+
+
 def build_fisk(src, cxx, pool):
-    """One unit per family, layout, sink and input, with the flags of FISK's own benchmarks."""
+    """One unit per family, layout, sink and input, with the flags of FISK's own benchmarks. Only those with a wanted case."""
     out = os.path.join(TARGET, "".join(c if c.isalnum() else "-" for c in f"{cxx} {a.cpu}"))
     os.makedirs(out, exist_ok=True)
     arm = platform.machine() in ("arm64", "aarch64") and not a.cpu.startswith("x86")
@@ -63,12 +72,14 @@ def build_fisk(src, cxx, pool):
              "-isystem", os.path.join(src, "include")]
     if arm and platform.system() == "Linux":
         flags += ["-isystem", os.path.join(HERE, "fisk", "linux-arm64")]
-    units = [("main", "main.cpp", []), ("other", "other.cpp", [])]
+    units = [("main", "main.cpp", [])] + [("other", "other.cpp", [])] * ("other" in a.group)
     for (layout, tag), sink, form in itertools.product((("kMSB", ""), ("kLSB", "-lsb")), range(3), range(4)):
         own = [f"-DLAYOUT={layout}", f'-DTAG="{tag}"', f"-DSINK={sink}", f"-DINPUT={form}"]
-        units.append((f"kmers{tag}-{sink}{form}", "kmers.cpp", own))
+        if needed("kmers", tag, sink, form): units.append((f"kmers{tag}-{sink}{form}", "kmers.cpp", own))
         for family, masks in (("set", 9), ("one", 1)):
-            units.append((f"{family}{tag}-{sink}{form}", "spaced.cpp", own + [f'-DFAMILY="{family}"', f"-DMASKS={masks}"]))
+            if needed(family, tag, sink, form):
+                units.append((f"{family}{tag}-{sink}{form}", "spaced.cpp", own + [f'-DFAMILY="{family}"', f"-DMASKS={masks}"]))
+    if len(units) == 1: sys.exit(f"No case in {', '.join(a.group)} contains {a.filter!r}")
     objects = [os.path.join(out, name + ".o") for name, _, _ in units]
     jobs = [pool.submit(run, *shlex.split(cxx), *flags, *own, "-c", os.path.join(HERE, "fisk", file), "-o", o)
             for (_, file, own), o in zip(units, objects)]
@@ -77,6 +88,7 @@ def build_fisk(src, cxx, pool):
         for job in jobs:
             job.result()
         run(*shlex.split(cxx), *objects, "-o", os.path.join(out, "fisk-bench"))
+        print(f"{cxx}: {len(units)} units, ready after {time.monotonic() - START:.0f} s", file=sys.stderr)
         return os.path.join(out, "fisk-bench")
     return link
 
@@ -166,6 +178,9 @@ def report(kind, times, wrong, ours):
         if name in ours: own[name, case][method] = t
         else: rivals[case][f"{method}, {name}"] = t
     table, rows = collections.defaultdict(lambda: collections.defaultdict(list)), []
+    if not own:
+        print(f"\nNo case for {kind} input contains {a.filter!r}.")
+        return rows
     for (name, case), methods in own.items():
         method = min(methods, key=methods.get)
         t = methods[method]
@@ -202,35 +217,36 @@ def report(kind, times, wrong, ours):
 
 
 def main():
-    start = time.monotonic()
     os.makedirs(TARGET, exist_ok=True)
     src = fetch()
-    programs = {}
+    programs, ours = {}, ["Bitloom", "copy"]
     with ThreadPoolExecutor(os.cpu_count()) as pool:
+        # One core compiles Bitloom while the others begin with FISK.
+        own = {"Bitloom": pool.submit(build_bitloom, ROOT, "bitloom")}
+        if a.base:
+            root, rev = base_checkout()
+            own[rev] = pool.submit(build_bitloom, root, "base-" + rev)
+            ours.append(rev)
         links = {cxx: build_fisk(src, cxx, pool) for cxx in a.cxx}
         for cxx, link in links.items():
             programs["FISK " + os.path.basename(shlex.split(cxx)[0])] = [link()]
-    this = build_bitloom(ROOT, "bitloom")
-    ours = ["Bitloom", "copy"]
-    programs["Bitloom"] = this
-    if a.base:
-        root, rev = base_checkout()
-        programs[rev] = build_bitloom(root, "base-" + rev)
-        ours.append(rev)
+        programs |= {name: job.result() for name, job in own.items()}
+    this = programs["Bitloom"]
     programs["copy"] = [shutil.copy2(exe, os.path.join(TARGET, f"copy{i}")) for i, exe in enumerate(this)]
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    print(f"Built in {time.monotonic() - start:.0f} s, largest process {peak / 1e9:.1f} GB", file=sys.stderr)
+    print(f"Built in {time.monotonic() - START:.0f} s, largest process {peak / 1e9:.1f} GB", file=sys.stderr)
     print(f"## Bitloom {run('git', '-C', ROOT, 'rev-parse', '--short', 'HEAD').strip()} against FISK {FISK_REV[:7]}\n")
     print(f"A ratio above 1 means that Bitloom is faster. Built for `{a.cpu}`, {a.laps} laps, "
           f"k {'known at run time only' if a.runtime_k else 'constant on the side of Bitloom'}. Speeds of single cases move between runs.\n\n```")
     for name, exes in programs.items():
         if name != "copy": print(f"{name}: " + launch(exes[0], "info", make_input("uniform")).strip().replace("\n", "\n    "))
     print("```")
-    failed = False
+    failed, found = False, 0
     for kind in a.input:
         bases, times, wrong = compare(kind, programs)
         rows = report(kind, times, wrong, ours)
         failed |= bool(wrong)
+        found += len(rows)
         sys.stdout.flush()
         if a.save:
             os.makedirs(a.save, exist_ok=True)
@@ -239,7 +255,7 @@ def main():
             with open(os.path.join(a.save, kind + "-laps.csv"), "w", newline="") as f:
                 csv.writer(f).writerows([("program", "case", "method", "bases", "ns of every lap"),
                                          *((*k, bases, *v) for k, v in times.items())])
-    sys.exit(failed)
+    sys.exit(failed or not found)
 
 
 main()

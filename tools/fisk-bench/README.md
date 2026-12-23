@@ -5,8 +5,10 @@ Times Bitloom and [FISK](https://github.com/lczech/fisk), a header-only C++20 li
 ```sh
 python3 tools/fisk-bench/run.py
 python3 tools/fisk-bench/run.py --cxx g++-14 clang++-18 --base main --laps 7
-python3 tools/fisk-bench/run.py --group one set --filter forward.packed
+python3 tools/fisk-bench/run.py --group one set --filter packed.checked
 ```
+
+`--group` and `--filter` choose cases by [name](#cases). Only the parts of FISK that have a chosen case are compiled, which is most of the time of a full run.
 
 The [workflow](../../.github/workflows/fisk.yml) runs it on shared runners. Start it by hand, for any branch, and read the report in the job summary.
 
