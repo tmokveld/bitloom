@@ -56,17 +56,28 @@ fn check<F: Format>(scanner: &SpacedScanner<F>, record: Record<'_>, want: &[Hit]
     scanner.scan_both(record, |i, id, f, r| got.push((i, id, f, r)));
     assert_eq!(got, want, "scan_both");
 
-    // Blocks group starts by mask, so restore the order of the scan.
+    // Blocks group starts by mask, so restore the order of the scan. Those of
+    // each mask are in order.
+    let mut ends = vec![0; scanner.masks().len()];
+    let mut after = |id: usize, start| {
+        assert!(start >= core::mem::replace(&mut ends[id], start + 8));
+    };
     let mut got = Vec::new();
     scanner.blocks(record, |id, block| {
         assert_ne!(block.live(), 0);
+        after(id, block.start());
         got.extend(block.hits().map(|(i, f)| (i, id, f)));
     });
     got.sort();
     assert_eq!(got, forward, "blocks");
     let mut got = Vec::new();
+    ends.fill(0);
+    let mut after = |id: usize, start| {
+        assert!(start >= core::mem::replace(&mut ends[id], start + 8));
+    };
     scanner.blocks_both(record, |id, a, b| {
         assert_eq!(a.start(), b.start());
+        after(id, a.start());
         for j in 0..8 {
             let lane = |x: &crate::kmer::Block| (x.live() >> j & 1 != 0).then(|| x.codes()[j]);
             if lane(a).or(lane(b)).is_some() {

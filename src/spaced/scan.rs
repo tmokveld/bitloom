@@ -73,6 +73,16 @@ impl SpacedScanner {
 )]
 struct Lines<T>(T);
 
+/// With `ALL`, the starts that are live on all strands.
+#[inline(always)]
+fn common<const STRANDS: usize, const ALL: bool>(live: [u128; STRANDS]) -> [u128; STRANDS] {
+    if ALL {
+        [live.iter().fold(u128::MAX, |all, live| all & live); STRANDS]
+    } else {
+        live
+    }
+}
+
 /// Codes of one mask at 128 starts on each strand.
 type Batch<const STRANDS: usize> = [[u64; STARTS]; STRANDS];
 
@@ -120,7 +130,7 @@ impl<F: Format> SpacedScanner<F> {
         record: impl Into<Record<'a>>,
         mut visit: impl FnMut(usize, usize, u64),
     ) {
-        self.words::<1>(
+        self.words::<1, false>(
             record.into(),
             #[inline(always)]
             |pos, mask, [code], _| visit(pos, mask, code),
@@ -135,7 +145,7 @@ impl<F: Format> SpacedScanner<F> {
         record: impl Into<Record<'a>>,
         mut visit: impl FnMut(usize, usize, Option<u64>, Option<u64>),
     ) {
-        self.words::<2>(
+        self.words::<2, false>(
             record.into(),
             #[inline(always)]
             |pos, mask, [f, r], [a, b]| visit(pos, mask, a.then_some(f), b.then_some(r)),
@@ -163,18 +173,27 @@ impl<F: Format> SpacedScanner<F> {
         policy: StrandPolicy,
         mut visit: impl FnMut(usize, usize, u64, Strand),
     ) {
-        self.words::<2>(
-            record.into(),
-            #[inline(always)]
-            |pos, mask, [f, r], live| match live {
-                [true, true] => {
+        let record = record.into();
+        if policy == StrandPolicy::Both {
+            return self.words::<2, true>(
+                record,
+                #[inline(always)]
+                |pos, mask, [f, r], _| {
                     let (code, strand) = choose(f, r, true);
                     visit(pos, mask, code, strand);
-                }
-                _ if policy == StrandPolicy::Both => {}
-                [true, false] => visit(pos, mask, f, Strand::Forward),
-                [false, true] => visit(pos, mask, r, Strand::Reverse),
-                [false, false] => {}
+                },
+            );
+        }
+        self.words::<2, false>(
+            record,
+            #[inline(always)]
+            |pos, mask, [f, r], live| {
+                let (code, strand) = match live {
+                    [true, true] => choose(f, r, true),
+                    [true, false] => (f, Strand::Forward),
+                    _ => (r, Strand::Reverse),
+                };
+                visit(pos, mask, code, strand);
             },
         );
     }
@@ -236,7 +255,8 @@ impl<F: Format> SpacedScanner<F> {
                 if live == 0 {
                     return;
                 }
-                let codes = if a == b {
+                // Lanes with one valid strand are not live for `Both`.
+                let codes = if a == b || policy == StrandPolicy::Both {
                     gather(|i| Pair::read(f, 2 * i).min(Pair::read(r, 2 * i)))
                 } else {
                     // The code of a dead lane must not win.
@@ -257,6 +277,10 @@ impl<F: Format> SpacedScanner<F> {
         record: Record<'_>,
         mut visit: impl FnMut(usize, usize, [u8; STRANDS], [&[u64; LANES]; STRANDS]),
     ) {
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
+        if let Some(extract) = &self.extract {
+            return extract.groups::<F, STRANDS>(record, visit);
+        }
         let own = record; // See `crate::window::tiles`.
         let mut codes = [[0; STARTS]; STRANDS];
         self.batches::<STRANDS>(
@@ -277,16 +301,17 @@ impl<F: Format> SpacedScanner<F> {
         );
     }
 
-    // Each start in order, then each mask.
+    // Each start in order, then each mask, where any strand has a hit. With `ALL`
+    // those where all have one.
     #[inline(always)]
-    fn words<const STRANDS: usize>(
+    fn words<const STRANDS: usize, const ALL: bool>(
         &self,
         record: Record<'_>,
         mut visit: impl FnMut(usize, usize, [u64; STRANDS], [bool; STRANDS]),
     ) {
         #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
         if let Some(extract) = &self.extract {
-            return extract.words::<F, STRANDS>(record, visit);
+            return extract.words::<F, STRANDS, ALL>(record, visit);
         }
         let own = record; // See `crate::window::tiles`.
         let masks = self.masks.len();
@@ -297,7 +322,7 @@ impl<F: Format> SpacedScanner<F> {
                 record,
                 #[inline(always)]
                 |pos, windows| {
-                    let live = self.codes(0, &own, pos, windows, codes);
+                    let live = common::<STRANDS, ALL>(self.codes(0, &own, pos, windows, codes));
                     let at = |j: usize| codes.each_ref().map(|codes| codes[j]);
                     if live == [u128::MAX; STRANDS] {
                         for j in 0..STARTS {
@@ -334,7 +359,7 @@ impl<F: Format> SpacedScanner<F> {
             |pos, windows| {
                 let (mut all, mut any) = (u128::MAX, 0);
                 for (mask, (codes, live)) in codes.iter_mut().zip(&mut live).enumerate() {
-                    *live = self.codes(mask, &own, pos, windows, codes);
+                    *live = common::<STRANDS, ALL>(self.codes(mask, &own, pos, windows, codes));
                     all = live.iter().fold(all, |all, live| all & live);
                     any = live.iter().fold(any, |any, live| any | live);
                 }

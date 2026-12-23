@@ -61,7 +61,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-Enable `features = ["simd"]` on the dependency to use vector instructions through `wide`. They are selected at compile time (AArch64 NEON, x86 SSE2 and later, or WebAssembly SIMD128). `bitloom::backend()` names the choice. On x86-64, builds with BMI2, such as those for `target-cpu=x86-64-v3`, also use its PEXT instruction through `safe_arch`, for scans of sets of masks with spans up to 32. This is the only choice made at run time: AMD CPUs before Zen 3 have a slow PEXT, and use vectors instead. Results do not depend on any of this.
+Enable `features = ["simd"]` on the dependency to use vector instructions through `wide`. They are selected at compile time (AArch64 NEON, x86 SSE2 and later, or WebAssembly SIMD128). `bitloom::backend()` names the choice. On x86-64, builds with BMI2, such as those for `target-cpu=x86-64-v3`, also use its PEXT instruction through `safe_arch`, for scans of masks with spans up to 32. This is the only choice made at run time: AMD CPUs before Zen 3 have a slow PEXT, and use vectors instead. Results do not depend on any of this.
 
 It speeds up packing, scans of ASCII records and spaced masks, on AArch64 as well as on x86-64. Scans of packed records for contiguous k-mers gain little from it. Builds for x86-64 are limited to SSE2 by default. Pass `-C target-cpu=x86-64-v3` or `native` to allow AVX2, with which packing is a few times faster again.
 

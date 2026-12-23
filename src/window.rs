@@ -27,7 +27,7 @@ mod short;
 mod source;
 mod words;
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
-pub(crate) use ahead::bases;
+pub(crate) use ahead::{Windows, bases};
 pub(crate) use lanes::Pair;
 pub(crate) use short::{Aligned, SHORT, short};
 use source::Bases;
@@ -385,6 +385,6 @@ fn runs(mut flags: u64, span: usize) -> u32 {
 
 /// The low `n` flags, for any `n`.
 #[inline(always)]
-fn low(n: usize) -> u64 {
+pub(crate) fn low(n: usize) -> u64 {
     if n >= 64 { u64::MAX } else { (1 << n) - 1 }
 }
