@@ -64,6 +64,11 @@ impl SpacedScanner {
     }
 }
 
+/// Buffers from the start of a cache line on. Otherwise their speed depends on
+/// where the frame of the caller puts them.
+#[repr(align(64))]
+struct Lines<T>(T);
+
 /// Codes of one mask at 128 starts on each strand.
 type Batch<const STRANDS: usize> = [[u64; STARTS]; STRANDS];
 
@@ -282,12 +287,13 @@ impl<F: Format> SpacedScanner<F> {
         let own = record; // See `crate::window::tiles`.
         let masks = self.masks.len();
         if masks == 1 {
-            let mut codes = [[0; STARTS]; STRANDS];
+            let mut codes = Lines([[0; STARTS]; STRANDS]);
+            let codes = &mut codes.0;
             return self.batches::<STRANDS>(
                 record,
                 #[inline(always)]
                 |pos, windows| {
-                    let live = self.codes(0, &own, pos, windows, &mut codes);
+                    let live = self.codes(0, &own, pos, windows, codes);
                     let at = |j: usize| codes.each_ref().map(|codes| codes[j]);
                     if live == [u128::MAX; STRANDS] {
                         for j in 0..STARTS {
@@ -429,7 +435,8 @@ impl<F: Format> SpacedScanner<F> {
         // of moving it does not depend on the span.
         let step = STEP.max(self.longest).div_ceil(STARTS).min(count);
         let blocks = Grams::<STRANDS>::blocks(self.longest, step);
-        let mut near = ([[[0; STARTS]; NEAR]; STRANDS], [0; NEAR]);
+        let mut near = Lines(([[[0; STARTS]; NEAR]; STRANDS], [0; NEAR]));
+        let near = &mut near.0;
         let mut far = (Vec::new(), Vec::new());
         let mut grams = if blocks <= NEAR {
             let strands = near.0.each_mut().map(|strand| &mut strand[..blocks]);
@@ -443,7 +450,7 @@ impl<F: Format> SpacedScanner<F> {
                 &mut far.1,
             )
         };
-        let mut planes = [[0; STARTS]; 8];
+        let mut planes = Lines([[0; STARTS]; 8]);
         for i in 0..count {
             if i.is_multiple_of(step) {
                 grams.fill::<F>(&own, STARTS * i, step);
@@ -451,7 +458,7 @@ impl<F: Format> SpacedScanner<F> {
             let mut windows = Windows {
                 grams: &grams,
                 batch: i % step,
-                planes: &mut planes,
+                planes: &mut planes.0,
             };
             visit(STARTS * i, &mut windows);
         }
