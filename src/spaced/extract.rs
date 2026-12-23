@@ -349,16 +349,25 @@ fn set<F: Format, const STRANDS: usize, const ALL: bool>(
 ) {
     if tile.is_full() {
         // A loop for each length of the rest, since a counter for it would take
-        // long compared to the codes of a few masks.
-        return match masks.len() % 8 {
-            0 => full::<F, STRANDS, 0>(masks, tile, visit),
-            1 => full::<F, STRANDS, 1>(masks, tile, visit),
-            2 => full::<F, STRANDS, 2>(masks, tile, visit),
-            3 => full::<F, STRANDS, 3>(masks, tile, visit),
-            4 => full::<F, STRANDS, 4>(masks, tile, visit),
-            5 => full::<F, STRANDS, 5>(masks, tile, visit),
-            6 => full::<F, STRANDS, 6>(masks, tile, visit),
-            _ => full::<F, STRANDS, 7>(masks, tile, visit),
+        // long compared to the codes of a few masks. So would the numbers of these
+        // masks if they were not constants.
+        return match masks.len() {
+            2 => full::<F, STRANDS, 2, false>(masks, tile, visit),
+            3 => full::<F, STRANDS, 3, false>(masks, tile, visit),
+            4 => full::<F, STRANDS, 4, false>(masks, tile, visit),
+            5 => full::<F, STRANDS, 5, false>(masks, tile, visit),
+            6 => full::<F, STRANDS, 6, false>(masks, tile, visit),
+            7 => full::<F, STRANDS, 7, false>(masks, tile, visit),
+            count => match count % 8 {
+                0 => full::<F, STRANDS, 0, true>(masks, tile, visit),
+                1 => full::<F, STRANDS, 1, true>(masks, tile, visit),
+                2 => full::<F, STRANDS, 2, true>(masks, tile, visit),
+                3 => full::<F, STRANDS, 3, true>(masks, tile, visit),
+                4 => full::<F, STRANDS, 4, true>(masks, tile, visit),
+                5 => full::<F, STRANDS, 5, true>(masks, tile, visit),
+                6 => full::<F, STRANDS, 6, true>(masks, tile, visit),
+                _ => full::<F, STRANDS, 7, true>(masks, tile, visit),
+            },
         };
     }
     for row in 0..STARTS / 4 {
@@ -376,15 +385,19 @@ fn set<F: Format, const STRANDS: usize, const ALL: bool>(
     }
 }
 
-/// Visit a tile where all masks hit. Their number is `N` more than a multiple
-/// of eight.
+/// Visit a tile where all masks hit. Their number is `N` with `MORE` unset, or
+/// else `N` more than a multiple of eight.
 #[inline(always)]
-fn full<F: Format, const STRANDS: usize, const N: usize>(
+fn full<F: Format, const STRANDS: usize, const N: usize, const MORE: bool>(
     masks: &[Kept],
     tile: Tile<'_, STRANDS>,
     visit: &mut impl FnMut(usize, usize, [u64; STRANDS], [bool; STRANDS]),
 ) {
-    let (eights, rest) = masks.as_chunks::<8>();
+    let (eights, rest) = if MORE {
+        masks.as_chunks::<8>()
+    } else {
+        (&[][..], masks)
+    };
     let rest = &rest[..N];
     for row in 0..STARTS / 4 {
         for p in 0..4 {
