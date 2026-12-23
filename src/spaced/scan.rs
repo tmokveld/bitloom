@@ -64,9 +64,13 @@ impl SpacedScanner {
     }
 }
 
-/// Buffers from the start of a cache line on. Otherwise their speed depends on
-/// where the frame of the caller puts them.
-#[repr(align(64))]
+/// Buffers from the start of a cache line on, if they are read with 32 bytes at
+/// a time. Otherwise the speed of a scan depends on where the frame of its
+/// caller puts them. Smaller vectors do not gain from this, and Zen 5 loses.
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"),
+    repr(align(64))
+)]
 struct Lines<T>(T);
 
 /// Codes of one mask at 128 starts on each strand.
