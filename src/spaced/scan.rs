@@ -1,3 +1,5 @@
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
+use super::extract::Extract;
 use super::slices::{Grams, Planes, STARTS, Slices};
 use super::{Error, Mask, StrandPolicy};
 use crate::block::Block;
@@ -30,6 +32,8 @@ pub struct SpacedScanner<F: Format = AcgtMsb> {
     kernels: Box<[[Slices; 2]]>,
     shortest: usize,
     longest: usize,
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
+    extract: Option<Extract>,
     format: PhantomData<F>,
 }
 
@@ -70,6 +74,8 @@ impl<F: Format> SpacedScanner<F> {
             kernels: masks.iter().map(strands).collect(),
             shortest: masks.iter().map(Mask::span).min().unwrap_or(1),
             longest: masks.iter().map(Mask::span).max().unwrap_or(1),
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
+            extract: Extract::new::<F>(&masks),
             masks,
             format: PhantomData,
         }
@@ -78,6 +84,18 @@ impl<F: Format> SpacedScanner<F> {
     /// The same scans with codes in another format.
     pub fn format<G: Format>(self) -> SpacedScanner<G> {
         SpacedScanner::build(self.masks)
+    }
+
+    /// The same scans, with PEXT if the spans allow it or without.
+    #[cfg(all(
+        test,
+        feature = "simd",
+        target_arch = "x86_64",
+        target_feature = "bmi2"
+    ))]
+    pub(super) fn extracting(mut self, on: bool) -> Self {
+        self.extract = on.then(|| Extract::fitting::<F>(&self.masks)).flatten();
+        self
     }
 
     /// The masks, in the order of their indices.
@@ -257,6 +275,10 @@ impl<F: Format> SpacedScanner<F> {
         record: Record<'_>,
         mut visit: impl FnMut(usize, usize, [u64; STRANDS], [bool; STRANDS]),
     ) {
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
+        if let Some(extract) = &self.extract {
+            return extract.words::<F, STRANDS>(record, visit);
+        }
         let own = record; // See `crate::window::tiles`.
         let masks = self.masks.len();
         if masks == 1 {

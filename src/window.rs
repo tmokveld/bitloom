@@ -20,10 +20,14 @@
 use crate::dna::Record;
 use crate::format::{Encoding, Format, lsb};
 
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
+mod ahead;
 mod lanes;
 mod short;
 mod source;
 mod words;
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
+pub(crate) use ahead::bases;
 pub(crate) use lanes::Pair;
 pub(crate) use short::{Aligned, SHORT, short};
 use source::Bases;

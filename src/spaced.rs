@@ -29,6 +29,8 @@
 
 use core::fmt;
 
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
+mod extract;
 mod mask;
 mod scan;
 mod slices;

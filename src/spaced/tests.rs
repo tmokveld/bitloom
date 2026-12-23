@@ -93,22 +93,32 @@ fn check<F: Format>(scanner: &SpacedScanner<F>, record: Record<'_>, want: &[Hit]
 }
 
 fn every_input<F: Format>(patterns: &[&str], text: &[u8]) {
+    for scanner in every_way::<F>(patterns) {
+        inputs(&scanner, patterns, text);
+    }
+}
+
+// The scanner that this CPU gets, and the others that the build has.
+fn every_way<F: Format>(patterns: &[&str]) -> Vec<SpacedScanner<F>> {
     let scanner = SpacedScanner::new(patterns).unwrap().format::<F>();
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2"))]
+    return vec![scanner.clone().extracting(true), scanner.extracting(false)];
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "bmi2")))]
+    vec![scanner]
+}
+
+fn inputs<F: Format>(scanner: &SpacedScanner<F>, patterns: &[&str], text: &[u8]) {
     let want = expected::<F>(patterns, text);
-    check(&scanner, text.into(), &want);
+    check(scanner, text.into(), &want);
     let dna = PackedDna::encode(text);
-    check(&scanner, (&dna).into(), &want);
+    check(scanner, (&dna).into(), &want);
     if text.iter().all(|b| b"ACGTacgt".contains(b)) {
-        check(&scanner, Record::Trusted(text), &want);
+        check(scanner, Record::Trusted(text), &want);
     }
     // A view with both planes at an odd origin.
     let cut = 3.min(text.len());
     let view = dna.view().slice(cut..text.len()).unwrap();
-    check(
-        &scanner,
-        view.into(),
-        &expected::<F>(patterns, &text[cut..]),
-    );
+    check(scanner, view.into(), &expected::<F>(patterns, &text[cut..]));
 }
 
 fn every_format(patterns: &[&str], text: &[u8]) {
@@ -139,12 +149,13 @@ fn every_short_mask_on_every_short_record() {
         for index in 0..5usize.pow(len) {
             let digit = |i| b"AcGTN"[index / 5usize.pow(i) % 5];
             let text: Vec<u8> = (0..len).map(digit).collect();
-            let scanner = SpacedScanner::new(&masks).unwrap();
-            check(
-                &scanner,
-                text.as_slice().into(),
-                &expected::<AcgtMsb>(&masks, &text),
-            );
+            for scanner in every_way::<AcgtMsb>(&masks) {
+                check(
+                    &scanner,
+                    text.as_slice().into(),
+                    &expected::<AcgtMsb>(&masks, &text),
+                );
+            }
         }
     }
 }
@@ -193,6 +204,60 @@ fn sets_with_mixed_spans_duplicates_and_many_masks() {
         for breaks in [0, 4, 30] {
             every_input::<AcgtMsb>(&masks, &oracle::record(&mut draw, 230, breaks));
             every_input::<AcgtLsb>(&masks, &oracle::record(&mut draw, 77, breaks));
+        }
+    }
+}
+
+#[test]
+fn sets_of_masks_that_fit_a_word() {
+    // Spans up to 32, whose windows one word holds, with skipped bases at
+    // either end, all 32 bases kept, and one to nine masks. The records end
+    // around a tile of 32 starts and around the 1024 starts of a chunk.
+    let full = "1".repeat(32);
+    let ends = format!("1{}1", "0".repeat(30));
+    let masks = [
+        "1101110111011010111011010110111",
+        full.as_str(),
+        "00110100",
+        ends.as_str(),
+        "0111011011101101011011110110100",
+        "1",
+        "10111011101101011011110110111011",
+        "011101110110101111011011011100",
+        "11110110101101110101110111011",
+    ];
+    let mut draw = oracle::random(0x428a_2f98);
+    for count in 1..=masks.len() {
+        let masks = &masks[masks.len() - count..];
+        for len in [0, 1, 27, 28, 31, 32, 33, 62, 63, 64, 65, 95, 160] {
+            for breaks in [0, 1, 5] {
+                every_format(masks, &oracle::record(&mut draw, len, breaks));
+            }
+        }
+    }
+    for starts in [1023, 1024, 1025] {
+        every_input::<AcgtMsb>(&masks, &oracle::record(&mut draw, starts + 31, 0));
+        every_input::<ActgLsb>(&masks, &oracle::record(&mut draw, starts + 31, 3));
+    }
+    every_input::<ActgMsb>(&masks, &oracle::record(&mut draw, 2049 + 31, 3));
+}
+
+#[test]
+fn one_break_under_a_set_at_every_position() {
+    // Around the end of a chunk of 1024 starts, and at the end of the record.
+    let mut draw = oracle::random(0x7137_4491);
+    let masks = [
+        "1101",
+        "0010110",
+        "1111011101110010111001011011111",
+        "10010",
+    ];
+    for (len, breaks) in [(100, 0..100), (1080, 1020..1060)] {
+        let clean = oracle::record(&mut draw, len, 0);
+        for i in breaks {
+            let mut text = clean.clone();
+            text[i] = b'n';
+            every_input::<AcgtMsb>(&masks, &text);
         }
     }
 }

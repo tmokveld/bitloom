@@ -12,7 +12,10 @@ keywords = ["kmer", "dna", "seeding", "bioinformatics"]
 categories = ["algorithms", "science::bioinformatics::sequence-analysis"]
 
 [features]
-simd = ["dep:wide"]
+simd = ["dep:wide", "dep:safe_arch"]
 
 [dependencies]
 wide = { version = "1.8.0", default-features = false, optional = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+safe_arch = { version = "1.2.0", default-features = false, optional = true }
