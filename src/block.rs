@@ -37,6 +37,11 @@ impl Block {
     }
 
     /// All lanes. Consult [`Self::live`] unless the block is full.
+    ///
+    /// With AVX-512, one load of all 64 bytes is a good default. Two loads of 32
+    /// bytes can be much faster after a forward scan of k-mers with `k < 30` in a
+    /// format that has the first base in the low digits. Compilers may write those
+    /// codes in parts, and a load of the whole block then waits for them.
     #[inline(always)]
     pub fn codes(&self) -> &[u64; LANES] {
         &self.codes
