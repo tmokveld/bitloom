@@ -208,7 +208,8 @@ pub(super) fn positions(x: V) -> P {
     P(x.0.map(|x| x as u16))
 }
 
-/// See [`append_each`].
+/// See [`append_each`]. With AVX2, whole rows are compared before anything is written.
+/// Two conditions for every single value take as long as the rest of the loop.
 #[inline(always)]
 pub(super) fn append_columns<const REPEATS: bool, const ZEROS: bool>(
     last: P,
@@ -216,5 +217,28 @@ pub(super) fn append_columns<const REPEATS: bool, const ZEROS: bool>(
     out: &mut [[u16; ROOM]; 8],
     n: &mut [usize; 8],
 ) {
-    append_each::<REPEATS, ZEROS>(last.0, rows.map(|x| x.0), out, n);
+    if !(REPEATS && cfg!(target_feature = "avx2")) {
+        return append_each::<REPEATS, ZEROS>(last.0, rows.map(|x| x.0), out, n);
+    }
+    // Where the value of each lane goes. There are at most `PER`.
+    let mut ends = [P::ZERO; 8];
+    let mut end = P(n.map(|n| n as u16));
+    let mut before = last;
+    for i in 0..8 {
+        ends[i] = end;
+        let mut drop = before.simd_eq(rows[i]);
+        if ZEROS {
+            drop |= rows[i].simd_eq(P::ZERO);
+        }
+        // All ones are minus one.
+        end = end + P([1; 8]) + drop;
+        before = rows[i];
+    }
+    for (lane, out) in out.iter_mut().enumerate() {
+        // In this order, so that the next value replaces one that is left out.
+        for i in 0..8 {
+            out[usize::from(ends[i].0[lane])] = rows[i].0[lane];
+        }
+        n[lane] = usize::from(end.0[lane]);
+    }
 }
