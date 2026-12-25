@@ -1,4 +1,4 @@
-use super::lanes::{CHUNK, MAX_W};
+use super::lanes::{CHUNK, MAX_W, PER};
 use super::{CanonicalMinimizerScanner, Error, MinimizerScanner};
 use crate::dna::{PackedDna, PackedDnaView, Record};
 use crate::kmer::tests::oracle::{opposite, pack, random, record};
@@ -78,8 +78,19 @@ impl Scanners {
         Self(MinimizerScanner::new(k, w).unwrap(), canonical.ok())
     }
 
-    /// Compare all hits of one record with those of `text`.
+    /// Compare all hits of one record with those of `text`, from the loop with lanes
+    /// and, if the record is short, from the one without.
     fn check(&mut self, record: Record<'_>, text: &[u8], want: &[Vec<usize>; 2]) {
+        for price in [0, 1 << 16] {
+            self.0.0.selector.price = price;
+            if let Some(scanner) = &mut self.1 {
+                scanner.0.selector.price = price;
+            }
+            self.check_loop(record, text, want);
+        }
+    }
+
+    fn check_loop(&mut self, record: Record<'_>, text: &[u8], want: &[Vec<usize>; 2]) {
         let (k, w) = (self.0.k(), self.0.w());
         let context = || format!("k {k}, w {w}, {} bases, {record:.60?}", text.len());
         let narrow = |starts: &[usize]| starts.iter().map(|x| *x as u32).collect::<Vec<_>>();
@@ -232,9 +243,14 @@ fn rank_zero_between_breaks() {
 #[test]
 fn chunks() {
     let mut draw = random(0xc2b2_ae35);
-    for (k, w) in [(5, 7), (21, 11)] {
+    // The last selects every k-mer.
+    for (k, w) in [(5, 7), (21, 11), (17, 1)] {
         let mut scanners = Scanners::new(k, w);
         let span = k + w - 1;
+        // The longest record for the loop without lanes and one more window.
+        for windows in [PER, PER + 1] {
+            scanners.check_text(&repeats(&mut draw, windows + span - 1));
+        }
         // The last window of a chunk, the first of the next and a few more.
         for windows in [CHUNK - 1, CHUNK, CHUNK + 1, CHUNK + 9, 2 * CHUNK + 1] {
             scanners.check_text(&repeats(&mut draw, windows + span - 1));

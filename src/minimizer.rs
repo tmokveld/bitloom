@@ -52,6 +52,7 @@ mod lanes;
 mod portable;
 #[cfg(feature = "simd")]
 mod simd;
+mod single;
 #[cfg(test)]
 mod tests;
 

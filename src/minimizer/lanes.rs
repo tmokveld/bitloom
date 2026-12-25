@@ -1,4 +1,4 @@
-//! The loop over a chunk of windows.
+//! The loop over a chunk of windows, and when to take the [other](single).
 //!
 //! The windows are cut into eight stretches that advance together, one base per
 //! step. An element is a hash in the upper and a position in the lower 16 bits, so
@@ -11,6 +11,7 @@
 use super::portable::{P, V, append_columns, positions, splat};
 #[cfg(feature = "simd")]
 use super::simd::{P, V, append_columns, positions, splat};
+use super::single;
 use crate::dna::PackedDnaView;
 use crate::window::load;
 
@@ -18,7 +19,7 @@ use crate::window::load;
 pub(super) const MAX_W: usize = 256;
 
 /// Most windows of a stretch. Keeps positions within 16 bits.
-const PER: usize = 4096;
+pub(super) const PER: usize = 4096;
 
 /// Most windows of a chunk.
 pub(super) const CHUNK: usize = 8 * PER;
@@ -33,6 +34,24 @@ const PAGE: usize = 4096;
 /// rightmost position first, and room to move them by a page.
 const WINDOW: usize = 2 * MAX_W + PAGE / size_of::<V>();
 
+/// What a step of the lanes costs, in bases of the loop without them. Vectors that
+/// fit the lanes make both cost about the same, so that the lanes always win.
+///
+/// Measured on EPYC 7763, Xeon 6975P-C, Neoverse-N2, Apple M5 and in Node. With a price
+/// that is off by two some short records take twice as long.
+const PRICE: usize =
+    if cfg!(target_feature = "avx2") || cfg!(all(feature = "simd", target_feature = "simd128")) {
+        1
+    } else if cfg!(all(feature = "simd", target_arch = "aarch64")) {
+        2
+    } else if cfg!(any(feature = "simd", target_arch = "aarch64")) {
+        3
+    } else if cfg!(target_family = "wasm") {
+        5
+    } else {
+        4
+    };
+
 const ONE: V = splat(1);
 const MOST: V = splat(u32::MAX);
 /// The bits of an element that hold its position.
@@ -46,13 +65,14 @@ fn fill(x: u32) -> V {
     V::from_array([x, x, x, x, x, x, x, x])
 }
 
-/// The hash that orders k-mers. The module documentation defines it.
+// Of the hash that orders k-mers. The module documentation defines it.
+pub(super) const FLIP: u32 = 0x5bd1_e995;
+pub(super) const LOW: u32 = 0x9e37_79b1;
+pub(super) const HIGH: u32 = 0x85eb_ca77;
+
 #[inline(always)]
 fn hash(low: V, high: V) -> V {
-    const FLIP: V = splat(0x5bd1_e995);
-    const LOW: V = splat(0x9e37_79b1);
-    const HIGH: V = splat(0x85eb_ca77);
-    (((low ^ FLIP) * LOW) ^ high) * HIGH
+    (((low ^ const { splat(FLIP) }) * const { splat(LOW) }) ^ high) * const { splat(HIGH) }
 }
 
 /// The words of a k-mer on one or two strands, in halves. Without `LONG` k is at
@@ -327,6 +347,9 @@ pub(super) struct Selector {
     window: Box<[V; WINDOW]>,
     kept: Box<[[u16; ROOM]; 8]>,
     stretches: [Stretch; 8],
+    ring: Box<single::Ring>,
+    /// [`PRICE`], which tests change to try both loops.
+    pub(super) price: usize,
 }
 
 impl Selector {
@@ -338,6 +361,8 @@ impl Selector {
             window: window.expect("the lengths are equal"),
             kept: kept.expect("the lengths are equal"),
             stretches: [Stretch::default(); 8],
+            ring: Box::new([[0; 2]; MAX_W]),
+            price: PRICE,
         }
     }
 
@@ -380,13 +405,27 @@ impl Selector {
         w: usize,
         mut next: usize,
     ) {
-        // The loop has a stack frame of its own below this one.
-        let here = 0u8;
-        let address = &raw const here as usize;
-        if bases.is_unbroken() {
-            self.lanes::<STRANDS, LONG, false>(bases, k, w, address);
+        let unbroken = bases.is_unbroken();
+        let windows = bases.len() + 2 - k - w;
+        let steps = windows.div_ceil(8) + k + w - 2;
+        if windows <= PER && self.price * steps > bases.len() {
+            let (ring, kept) = (&mut *self.ring, &mut self.kept[0]);
+            let to = if unbroken {
+                single::select::<STRANDS, false>(bases, k, w, ring, kept)
+            } else {
+                single::select::<STRANDS, true>(bases, k, w, ring, kept)
+            };
+            self.stretches = [Stretch::default(); 8];
+            self.stretches[0].to = to;
         } else {
-            self.lanes::<STRANDS, LONG, true>(bases, k, w, address);
+            // The loop has a stack frame of its own below this one.
+            let here = 0u8;
+            let address = &raw const here as usize;
+            if unbroken {
+                self.lanes::<STRANDS, LONG, false>(bases, k, w, address);
+            } else {
+                self.lanes::<STRANDS, LONG, true>(bases, k, w, address);
+            }
         }
         // A stretch has no repetitions, but can start with what another has.
         for (x, kept) in self.stretches.iter_mut().zip(self.kept.iter()) {
