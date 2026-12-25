@@ -44,6 +44,17 @@ const KEEP: [[u8; 16]; 256] = {
     table
 };
 
+/// How many lanes remain. Not every processor can count bits quickly.
+const KEPT: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut drop = 0;
+    while drop < 256 {
+        table[drop] = (drop as u8).count_zeros() as u8;
+        drop += 1;
+    }
+    table
+};
+
 /// Rows become columns.
 #[inline(always)]
 fn transpose(rows: [P; 8]) -> [P; 8] {
@@ -75,7 +86,7 @@ fn keep(x: P, drop: u8, out: &mut [u16; ROOM], n: usize) -> usize {
     for (out, bytes) in out.iter_mut().zip(kept.to_array().as_chunks().0) {
         *out = u16::from_le_bytes(*bytes);
     }
-    n + drop.count_zeros() as usize
+    n + usize::from(KEPT[usize::from(drop)])
 }
 
 /// Append each column of `rows` to its own output, without values that equal the

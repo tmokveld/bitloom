@@ -110,7 +110,7 @@ impl<const STRANDS: usize, const LONG: bool> Words<STRANDS, LONG> {
     }
 }
 
-/// The bases of eight stretches.
+/// The bases of eight stretches. Both planes have at least eight bytes.
 #[derive(Clone, Copy)]
 struct Bases<'a> {
     payload: &'a [u8],
@@ -120,17 +120,25 @@ struct Bases<'a> {
     flags: [usize; 8],
 }
 
+/// Eight bytes with the one that holds `bit`, and how many bits come before it.
+#[inline(always)]
+fn eight(plane: &[u8], bit: usize) -> ([u8; 8], usize) {
+    // Near the end these are the last eight. A copy of the rest would be a call,
+    // around which the loop has to save its vectors.
+    let start = (bit / 8).min(plane.len() - 8);
+    (*plane[start..].first_chunk().unwrap(), bit - 8 * start)
+}
+
 impl Bases<'_> {
-    /// The 16 bases from step `t` on, the first in the high bits. Those past the
-    /// end have any digit.
+    /// The 16 bases from step `t` on, the first in the high bits. There must be one.
+    /// Those past the end have any digit.
     #[inline(always)]
     fn sixteen(&self, t: usize) -> V {
         let mut out = [0; 8];
         let mut i = 0;
         while i < 8 {
-            let bit = self.digits[i] + 2 * t;
-            let word = u64::from_be_bytes(load(self.payload, bit / 8));
-            out[i] = (word << (bit % 8) >> 32) as u32;
+            let (bytes, before) = eight(self.payload, self.digits[i] + 2 * t);
+            out[i] = (u64::from_be_bytes(bytes) << before >> 32) as u32;
             i += 1;
         }
         V::from_array(out)
@@ -142,8 +150,8 @@ impl Bases<'_> {
         let mut out = [0; 8];
         let mut i = 0;
         while i < 8 {
-            let bit = self.flags[i] + t;
-            out[i] = u32::from_le_bytes(load(self.validity, bit / 8)) >> (bit % 8);
+            let (bytes, before) = eight(self.validity, self.flags[i] + t);
+            out[i] = (u64::from_le_bytes(bytes) >> before) as u32;
             i += 1;
         }
         V::from_array(out)
@@ -310,25 +318,25 @@ impl Selector {
         }
     }
 
-    /// Select from all windows of `bases`, from one to [`CHUNK`]. `last` is the
-    /// start before them, which does not count again if it comes first.
+    /// Select from all windows of `bases`, from one to [`CHUNK`]. `next` is one past
+    /// the start that was selected before them, or zero. That does not count again.
     // Not generic, so that these are compiled once and not for every caller.
     #[inline(never)]
-    pub(super) fn forward(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, last: usize) {
+    pub(super) fn forward(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, next: usize) {
         if k > 16 {
-            self.select::<1, true>(bases, k, w, last);
+            self.select::<1, true>(bases, k, w, next);
         } else {
-            self.select::<1, false>(bases, k, w, last);
+            self.select::<1, false>(bases, k, w, next);
         }
     }
 
     /// The same for canonical k-mers.
     #[inline(never)]
-    pub(super) fn canonical(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, last: usize) {
+    pub(super) fn canonical(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, next: usize) {
         if k > 16 {
-            self.select::<2, true>(bases, k, w, last);
+            self.select::<2, true>(bases, k, w, next);
         } else {
-            self.select::<2, false>(bases, k, w, last);
+            self.select::<2, false>(bases, k, w, next);
         }
     }
 
@@ -347,7 +355,7 @@ impl Selector {
         bases: PackedDnaView<'_>,
         k: usize,
         w: usize,
-        mut last: usize,
+        mut next: usize,
     ) {
         // The loop has a stack frame of its own below this one.
         let here = 0u8;
@@ -357,12 +365,19 @@ impl Selector {
         } else {
             self.lanes::<STRANDS, LONG, true>(bases, k, w, address);
         }
-        // A stretch has no repetitions, but can start with the last of another.
+        // A stretch has no repetitions, but can start with what another has.
         for (x, kept) in self.stretches.iter_mut().zip(self.kept.iter()) {
-            let start = |position: u16| x.start.wrapping_sub(1).wrapping_add(position.into());
-            if let [first, .., end] | [first @ end] = kept[..x.to] {
-                x.from = usize::from(start(first) == last);
-                last = start(end);
+            // Positions count from one.
+            let end = |position: &u16| x.start + usize::from(*position);
+            let kept = &kept[..x.to];
+            x.from = if STRANDS == 2 {
+                usize::from(kept.first().is_some_and(|x| end(x) == next))
+            } else {
+                // Leftmost minima never go back.
+                kept.iter().take_while(|x| end(x) <= next).count()
+            };
+            if let Some(last) = kept[x.from..].last() {
+                next = end(last);
             }
         }
     }
@@ -381,7 +396,14 @@ impl Selector {
         // Stretches at the end overlap unless there is a multiple of eight.
         let per = windows.div_ceil(8);
         let start: [usize; 8] = core::array::from_fn(|i| (i * per).min(windows - per));
-        let (payload, validity, dp, dv) = bases.planes();
+        let (mut payload, mut validity, dp, dv) = bases.planes();
+        let short = [payload, validity].map(|plane| load::<8>(plane, 0));
+        if payload.len() < 8 {
+            payload = &short[0];
+        }
+        if validity.len() < 8 {
+            validity = &short[1];
+        }
         let bases = Bases {
             payload,
             validity,
@@ -401,15 +423,17 @@ impl Selector {
 
         // Everything before the first complete window.
         let mut next = V::ZERO;
-        for t in 0..span - 1 {
+        for t in 0..k - 1 {
             if t % 16 == 0 {
                 next = steps.load(t);
             }
-            if t < k - 1 {
-                steps.base(&mut next);
-            } else {
-                steps.kmer(&mut next);
+            steps.base(&mut next);
+        }
+        for t in 0..w - 1 {
+            if t % 16 == 0 {
+                next = steps.load(k - 1 + t);
             }
+            steps.kmer(&mut next);
         }
 
         let mut n = [0; 8];
@@ -436,9 +460,10 @@ impl Selector {
                     *out = positions(chosen);
                 }
                 if done < per {
-                    if done == 0 {
+                    if STRANDS == 2 && done == 0 {
                         // Windows that the stretch before has too go with the
-                        // repetitions. These are fewer than eight or all.
+                        // repetitions. These are fewer than eight or all. Those of
+                        // one strand need no care, since their starts increase.
                         let mut rows = out.map(|x| x.to_array());
                         for lane in 0..8 {
                             let shared = lane * per - start[lane];

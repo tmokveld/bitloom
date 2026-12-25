@@ -125,8 +125,8 @@ impl Scan {
     ) {
         let span = self.k + self.w - 1;
         let windows = (record.len() + 1).saturating_sub(span);
-        // No start of a record is this large.
-        let mut last = usize::MAX;
+        // One past the last start.
+        let mut next = 0usize;
         let mut first = 0;
         while first < windows {
             let count = (windows - first).min(CHUNK);
@@ -147,12 +147,12 @@ impl Scan {
                 bases,
                 self.k,
                 self.w,
-                last.wrapping_sub(first),
+                next.saturating_sub(first),
             );
             for (base, starts) in self.selector.starts() {
                 visit(bases, first, base, starts);
                 if let Some(x) = starts.last() {
-                    last = first.wrapping_add(base).wrapping_add(usize::from(*x));
+                    next = (first + 1).wrapping_add(base).wrapping_add(usize::from(*x));
                 }
             }
             first += count;
