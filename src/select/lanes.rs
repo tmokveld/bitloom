@@ -35,29 +35,36 @@ const PAGE: usize = 4096;
 /// rightmost position first, and room to move them by a page.
 const WINDOW: usize = 2 * MAX_W + PAGE / size_of::<V>();
 
-/// What a step of the lanes costs, in bases of the loop without them. Vectors that
-/// fit the lanes make both cost about the same, so that the lanes always win.
+/// What a step of the lanes costs, in halves of what a base costs the loop without them.
+/// Vectors that fit the lanes make both cost about the same, so that the lanes always win.
 ///
-/// Measured on EPYC 7763, Xeon 6975P-C, Neoverse-N2, Apple M5 and in Node. With a price
-/// that is off by two some short records take twice as long.
+/// Measured on EPYC 7763, 9V45 and 9V74, Xeon 6975P-C and 8573C, Neoverse-N2, Apple M5 and
+/// in Node. With a price that is off by two bases some short records take twice as long.
 const fn price(strands: usize, long: bool, rule: u8) -> usize {
-    if cfg!(target_feature = "avx2") || cfg!(all(feature = "simd", target_feature = "simd128")) {
-        1
-    } else if cfg!(all(feature = "simd", target_arch = "aarch64")) {
+    let simd = cfg!(feature = "simd");
+    if cfg!(target_feature = "avx2") {
+        // Without `simd`, two halves of a k-mer cost more than the one word of the other loop.
+        if !simd && long && is_whole(rule) {
+            5
+        } else {
+            2
+        }
+    } else if simd && cfg!(target_feature = "simd128") {
         2
-    } else if cfg!(any(feature = "simd", target_arch = "aarch64")) {
-        3
+    } else if simd && cfg!(target_arch = "aarch64") {
+        4
+    } else if simd || cfg!(target_arch = "aarch64") {
+        6
     } else if cfg!(target_family = "wasm") {
-        5
+        10
     } else {
         // SSE2. K-mers above 16 bases take two halves in the lanes, but one word without
-        // them. Syncmers need less than minimizers without lanes. Also measured on EPYC
-        // 9V45 and 9V74 and Xeon 8573C.
+        // them. Syncmers need less than minimizers without lanes.
         match (strands, long, rule) {
-            (2, true, OPEN) => 7,
-            (_, true, OPEN) => 6,
-            (_, _, CLOSED | OPEN) | (2, true, _) => 5,
-            _ => 4,
+            (2, true, OPEN) => 14,
+            (_, true, OPEN) => 12,
+            (_, _, CLOSED | OPEN) | (2, true, _) => 10,
+            _ => 8,
         }
     }
 }
@@ -606,7 +613,7 @@ impl Selector {
         let windows = bases.len() + 2 - k - w;
         let steps = windows.div_ceil(8) + k + w - 2;
         let price = self.price.unwrap_or(const { price(STRANDS, LONG, RULE) });
-        if windows <= PER && price * steps > bases.len() {
+        if windows <= PER && price * steps > 2 * bases.len() {
             let (ring, kept) = (&mut *self.ring, &mut self.kept[0]);
             let to = match (is_whole(RULE), unbroken) {
                 (false, true) => single::kmers::<STRANDS, false, RULE>(bases, k, w, ring, kept),
