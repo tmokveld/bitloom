@@ -40,7 +40,7 @@ const WINDOW: usize = 2 * MAX_W + PAGE / size_of::<V>();
 ///
 /// Measured on EPYC 7763, Xeon 6975P-C, Neoverse-N2, Apple M5 and in Node. With a price
 /// that is off by two some short records take twice as long.
-const PRICE: usize =
+const fn price(strands: usize, long: bool, rule: u8) -> usize {
     if cfg!(target_feature = "avx2") || cfg!(all(feature = "simd", target_feature = "simd128")) {
         1
     } else if cfg!(all(feature = "simd", target_arch = "aarch64")) {
@@ -50,8 +50,17 @@ const PRICE: usize =
     } else if cfg!(target_family = "wasm") {
         5
     } else {
-        4
-    };
+        // SSE2. K-mers above 16 bases take two halves in the lanes, but one word without
+        // them. Syncmers need less than minimizers without lanes. Also measured on EPYC
+        // 9V45 and 9V74 and Xeon 8573C.
+        match (strands, long, rule) {
+            (2, true, OPEN) => 7,
+            (_, true, OPEN) => 6,
+            (_, _, CLOSED | OPEN) | (2, true, _) => 5,
+            _ => 4,
+        }
+    }
+}
 
 const ONE: V = splat(1);
 const MOST: V = splat(u32::MAX);
@@ -482,8 +491,8 @@ pub(crate) struct Selector {
     kept: Box<[[u16; ROOM]; 8]>,
     stretches: [Stretch; 8],
     ring: Box<single::Ring>,
-    /// [`PRICE`], which tests change to try both loops.
-    pub(crate) price: usize,
+    /// Instead of [`price`], for tests that try both loops.
+    pub(crate) price: Option<usize>,
 }
 
 impl Selector {
@@ -496,7 +505,7 @@ impl Selector {
             kept: kept.expect("the lengths are equal"),
             stretches: [Stretch::default(); 8],
             ring: Box::new([[0; 2]; MAX_W]),
-            price: PRICE,
+            price: None,
         }
     }
 
@@ -577,7 +586,8 @@ impl Selector {
         let unbroken = bases.is_unbroken();
         let windows = bases.len() + 2 - k - w;
         let steps = windows.div_ceil(8) + k + w - 2;
-        if windows <= PER && self.price * steps > bases.len() {
+        let price = self.price.unwrap_or(const { price(STRANDS, LONG, RULE) });
+        if windows <= PER && price * steps > bases.len() {
             let (ring, kept) = (&mut *self.ring, &mut self.kept[0]);
             let to = match (is_whole(RULE), unbroken) {
                 (false, true) => single::kmers::<STRANDS, false, RULE>(bases, k, w, ring, kept),

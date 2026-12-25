@@ -73,8 +73,8 @@ impl Scanners {
     /// and, if the record is short, from the one without.
     fn check(&mut self, record: Record<'_>, text: &[u8], want: &[Vec<usize>; 2]) {
         for price in [0, 1 << 16] {
-            self.0.0.selector.price = price;
-            self.1.0.selector.price = price;
+            self.0.0.selector.price = Some(price);
+            self.1.0.selector.price = Some(price);
             self.check_loop(record, text, want);
         }
     }
