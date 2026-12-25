@@ -140,7 +140,8 @@ fn main() -> Result<(), Error> {
 
 - **Hits:** A k-mer that several windows in a row select is one hit. A window with a break selects nothing, and neither does a record with fewer than `k + w - 1` bases.
 - **Order:** The documentation of the `minimizer` module defines the hash and how ties are settled. Both are part of the interface, so selected k-mers can be stored. The two scanners select different k-mers: use one of them, with the same `k` and `w`, for everything you compare.
-- **Canonical k-mers:** `k + w` must be even. Starts can go back and the same start can come again, which is rare outside of repeats.
+- **Repeats:** Every window decides by itself, also between equal k-mers. A tandem repeat with a unit of up to `w` bases keeps at least one k-mer per unit, and a run of one base keeps all of them.
+- **Canonical k-mers:** Starts can go back and the same start can come again, which is rare outside of repeats. An odd `k + w - 1` is slightly faster than an even one.
 - **Scanners:** They reuse buffers and take `&mut self`. Give each thread a clone. If you need only the starts, `positions` is faster than `scan`.
 
 ## Reusable DNA records

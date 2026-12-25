@@ -75,6 +75,27 @@ fn hash(low: V, high: V) -> V {
     (((low ^ const { splat(FLIP) }) * const { splat(LOW) }) ^ high) * const { splat(HIGH) }
 }
 
+/// Whether the leftmost of equal k-mers counts in a window with as many G and T as
+/// A and C: unless it comes after its reverse complement in alphabetical order. That
+/// is the opposite on the other strand, if the two differ at all.
+#[cold]
+#[inline(never)]
+pub(super) fn is_left(bases: PackedDnaView<'_>, start: usize, span: usize) -> bool {
+    // A base that differs has a partner in the other half that does too.
+    let half = span / 2;
+    let mut i = 0;
+    while i < half {
+        let n = (half - i).min(32);
+        let ahead = bases.word(start + i, n).bits();
+        let opposite = bases.word(start + span - i - n, n).reverse_complement();
+        if ahead != opposite.bits() {
+            return ahead < opposite.bits();
+        }
+        i += n;
+    }
+    true
+}
+
 /// The words of a k-mer on one or two strands, in halves. Without `LONG` k is at
 /// most 16 and the upper halves are zero.
 #[derive(Clone, Copy)]
@@ -273,6 +294,22 @@ pub(super) fn append_each<const BREAKS: bool>(
     }
 }
 
+/// Replace the rightmost by the leftmost minima, which `tied` has if they differ in a
+/// draw, where those count. The windows of the first row start at `first`.
+#[cold]
+#[inline(never)]
+fn settle(bases: PackedDnaView<'_>, first: [usize; 8], span: usize, tied: &[P; 8], out: &mut [P]) {
+    for (row, (out, tied)) in out.iter_mut().zip(tied).enumerate() {
+        let (mut x, tied) = (out.to_array(), tied.to_array());
+        for lane in 0..8 {
+            if tied[lane] != 0 && is_left(bases, first[lane] + row, span) {
+                x[lane] = tied[lane];
+            }
+        }
+        *out = P::from_array(x);
+    }
+}
+
 /// What a step carries to the next. A step takes one base in each lane, which ends
 /// a k-mer and a window.
 struct Steps<'a, const STRANDS: usize, const LONG: bool, const BREAKS: bool> {
@@ -286,7 +323,7 @@ struct Steps<'a, const STRANDS: usize, const LONG: bool, const BREAKS: bool> {
     run: V,
     k: V,
     /// Half the bases of a window less those that are G or T. Negative if the
-    /// leftmost minimum counts.
+    /// leftmost minimum counts. Zero is a draw if a window has an even number.
     lead: V,
 }
 
@@ -372,19 +409,21 @@ impl Selector {
     #[inline(never)]
     pub(super) fn forward(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, next: usize) {
         if k > 16 {
-            self.select::<1, true>(bases, k, w, next);
+            self.select::<1, true, false>(bases, k, w, next);
         } else {
-            self.select::<1, false>(bases, k, w, next);
+            self.select::<1, false, false>(bases, k, w, next);
         }
     }
 
     /// The same for canonical k-mers.
     #[inline(never)]
     pub(super) fn canonical(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, next: usize) {
-        if k > 16 {
-            self.select::<2, true>(bases, k, w, next);
-        } else {
-            self.select::<2, false>(bases, k, w, next);
+        // Draws take time to find, so windows without them have a loop of their own.
+        match (k > 16, (k + w) % 2 == 1) {
+            (true, true) => self.select::<2, true, true>(bases, k, w, next),
+            (true, false) => self.select::<2, true, false>(bases, k, w, next),
+            (false, true) => self.select::<2, false, true>(bases, k, w, next),
+            (false, false) => self.select::<2, false, false>(bases, k, w, next),
         }
     }
 
@@ -397,8 +436,9 @@ impl Selector {
         stretches.map(|(x, kept)| (x.start.wrapping_sub(1), &kept[x.from..x.to]))
     }
 
+    /// `EVEN` is for two strands and windows with an even number of bases.
     #[inline(always)]
-    fn select<const STRANDS: usize, const LONG: bool>(
+    fn select<const STRANDS: usize, const LONG: bool, const EVEN: bool>(
         &mut self,
         bases: PackedDnaView<'_>,
         k: usize,
@@ -411,9 +451,9 @@ impl Selector {
         if windows <= PER && self.price * steps > bases.len() {
             let (ring, kept) = (&mut *self.ring, &mut self.kept[0]);
             let to = if unbroken {
-                single::select::<STRANDS, false>(bases, k, w, ring, kept)
+                single::select::<STRANDS, false, EVEN>(bases, k, w, ring, kept)
             } else {
-                single::select::<STRANDS, true>(bases, k, w, ring, kept)
+                single::select::<STRANDS, true, EVEN>(bases, k, w, ring, kept)
             };
             self.stretches = [Stretch::default(); 8];
             self.stretches[0].to = to;
@@ -422,9 +462,9 @@ impl Selector {
             let here = 0u8;
             let address = &raw const here as usize;
             if unbroken {
-                self.lanes::<STRANDS, LONG, false>(bases, k, w, address);
+                self.lanes::<STRANDS, LONG, false, EVEN>(bases, k, w, address);
             } else {
-                self.lanes::<STRANDS, LONG, true>(bases, k, w, address);
+                self.lanes::<STRANDS, LONG, true, EVEN>(bases, k, w, address);
             }
         }
         // A stretch has no repetitions, but can start with what another has.
@@ -445,20 +485,20 @@ impl Selector {
     }
 
     #[inline(never)]
-    fn lanes<const STRANDS: usize, const LONG: bool, const BREAKS: bool>(
+    fn lanes<const STRANDS: usize, const LONG: bool, const BREAKS: bool, const EVEN: bool>(
         &mut self,
-        bases: PackedDnaView<'_>,
+        view: PackedDnaView<'_>,
         k: usize,
         w: usize,
         address: usize,
     ) {
         let span = k + w - 1;
-        let windows = bases.len() + 1 - span;
+        let windows = view.len() + 1 - span;
         assert!((1..=CHUNK).contains(&windows) && w <= MAX_W);
         // Stretches at the end overlap unless there is a multiple of eight.
         let per = windows.div_ceil(8);
         let start: [usize; 8] = core::array::from_fn(|i| (i * per).min(windows - per));
-        let (mut payload, mut validity, dp, dv) = bases.planes();
+        let (mut payload, mut validity, dp, dv) = view.planes();
         let short = [payload, validity].map(|plane| load::<8>(plane, 0));
         if payload.len() < 8 {
             payload = &short[0];
@@ -510,18 +550,41 @@ impl Selector {
             }
             for _ in 0..2 {
                 let mut out = [P::ZERO; 8];
-                for out in &mut out {
+                // In windows with an even number of bases also the leftmost minima, and
+                // what decides between the two.
+                let (mut left, mut lead) = ([P::ZERO; 8], [P::ZERO; 8]);
+                for i in 0..8 {
                     let least = steps.kmer(&mut next);
                     let mut chosen = least[0];
                     if STRANDS == 2 {
                         let leftmost: V = V::ZERO - (steps.lead >> 31);
                         chosen = leftmost.bitselect(chosen, turn_back::<BREAKS>(least[1]));
+                        if EVEN {
+                            left[i] = positions(least[0]);
+                            lead[i] = positions(steps.lead);
+                        }
                         steps.lead += leaves >> 31;
                         leaves <<= 2;
                     }
-                    *out = positions(chosen);
+                    out[i] = positions(chosen);
                 }
                 if done < per {
+                    if EVEN {
+                        // A draw only matters if the two differ.
+                        let mut any = P::ZERO;
+                        let mut tied = [P::ZERO; 8];
+                        for i in 0..8 {
+                            tied[i] = lead[i].simd_eq(P::ZERO) & !left[i].simd_eq(out[i]);
+                            any |= tied[i];
+                        }
+                        if any.any() {
+                            let rows = (per - done).min(8);
+                            for i in 0..8 {
+                                tied[i] &= left[i];
+                            }
+                            settle(view, start.map(|x| x + done), span, &tied, &mut out[..rows]);
+                        }
+                    }
                     if STRANDS == 2 && done == 0 {
                         // Windows that the stretch before has too go with the
                         // repetitions. These are fewer than eight or all. Those of

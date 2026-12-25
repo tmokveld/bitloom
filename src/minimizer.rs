@@ -24,6 +24,10 @@
 //! select is one hit. A window with a break selects nothing. Neither does a record
 //! with fewer than `k + w - 1` bases, or a part of one between breaks.
 //!
+//! Every window decides by itself, also between equal k-mers. So a tandem repeat with
+//! a unit of up to `w` bases keeps at least one k-mer per unit, and a run of one base
+//! keeps all of them.
+//!
 //! # Order
 //!
 //! The hash takes the code of a k-mer in the native format,
@@ -65,9 +69,6 @@ pub enum Error {
     InvalidLength { k: usize },
     /// The number of k-mers per window is outside `1..=256`.
     InvalidWindow { w: usize },
-    /// The `k + w - 1` bases of a window are an even number, which canonical
-    /// k-mers do not allow.
-    EvenWindow { k: usize, w: usize },
 }
 
 impl fmt::Display for Error {
@@ -77,11 +78,6 @@ impl fmt::Display for Error {
             Self::InvalidWindow { w } => {
                 write!(f, "window of {w} k-mers is outside 1..={MAX_W}")
             }
-            Self::EvenWindow { k, w } => write!(
-                f,
-                "windows of {w} k-mers of length {k} have an even number of bases, \
-                 canonical minimizers need an odd one"
-            ),
         }
     }
 }
@@ -263,8 +259,14 @@ impl MinimizerScanner {
 ///
 /// A record and its reverse complement give the same keys, at mirrored starts and in
 /// the opposite order. Among k-mers of equal rank the leftmost counts if more than
-/// half of the bases of the window are G or T, otherwise the rightmost. An odd number
-/// of bases rules out a draw, so `k + w` has to be even.
+/// half of the bases of the window are G or T, and the rightmost if fewer are. If it
+/// is exactly half, the leftmost counts unless the window comes after its reverse
+/// complement in alphabetical order. Only an even `k + w - 1` allows that. An odd one
+/// is slightly faster.
+///
+/// A window that is its own reverse complement, such as `ATATAT`, looks the same from
+/// both strands. The key it selects is the same too, but its start is not mirrored,
+/// and the key can come a different number of times in a row.
 ///
 /// **Starts can go back, and a start can come again.** Both need k-mers of equal
 /// rank and are rare outside of repeats. Sort the starts and remove duplicates if
@@ -306,22 +308,10 @@ impl CanonicalMinimizerScanner {
     /// Prepare to select from windows of `w` consecutive k-mers.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidLength`] if `k` is outside `1..=32`,
-    /// [`Error::InvalidWindow`] if `w` is outside `1..=256` and otherwise
-    /// [`Error::EvenWindow`] if `k + w` is odd.
-    ///
-    /// ```
-    /// use bitloom::minimizer::{CanonicalMinimizerScanner, Error};
-    /// assert!(CanonicalMinimizerScanner::new(15, 11).is_ok());
-    /// let error = CanonicalMinimizerScanner::new(15, 10).unwrap_err();
-    /// assert_eq!(error, Error::EvenWindow { k: 15, w: 10 });
-    /// ```
+    /// Returns [`Error::InvalidLength`] if `k` is outside `1..=32` and
+    /// [`Error::InvalidWindow`] if `w` is outside `1..=256`.
     pub fn new(k: usize, w: usize) -> Result<Self, Error> {
-        let scan = Scan::new(k, w)?;
-        if !(k + w).is_multiple_of(2) {
-            return Err(Error::EvenWindow { k, w });
-        }
-        Ok(Self(scan))
+        Scan::new(k, w).map(Self)
     }
 
     /// Visit `(start, key, strand)` of every hit, where key and strand are those of

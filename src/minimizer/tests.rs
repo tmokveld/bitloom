@@ -3,21 +3,31 @@ use super::{CanonicalMinimizerScanner, Error, MinimizerScanner};
 use crate::dna::{PackedDna, PackedDnaView, Record};
 use crate::kmer::tests::oracle::{opposite, pack, random, record};
 use crate::kmer::{DnaKmer, Strand};
+use core::cmp::Ordering;
 
-/// Shapes that both scanners support, with every way to hold a word and windows
-/// around the size of a vector.
-const SHAPES: [(usize, usize); 13] = [
+/// Every way to hold a word, windows around the size of a vector, and odd and even
+/// numbers of bases per window.
+const SHAPES: [(usize, usize); 22] = [
     (1, 1),
+    (1, 2),
+    (2, 3),
     (3, 3),
+    (4, 1),
+    (5, 6),
     (5, 7),
+    (15, 10),
     (15, 11),
     (16, 8),
+    (16, 9),
     (16, 16),
     (17, 1),
     (17, 9),
+    (17, 10),
     (19, 5),
+    (19, 10),
     (21, 11),
     (31, 19),
+    (31, 40),
     (32, 2),
     (32, 32),
 ];
@@ -54,9 +64,14 @@ fn expected(text: &[u8], k: usize, w: usize, canonical: bool) -> Vec<usize> {
             continue;
         };
         let least = window.iter().min().unwrap();
-        let bases = &text[first..first + k + w - 1];
-        let high = bases.iter().filter(|x| b"GTgt".contains(x)).count();
-        let at = if canonical && 2 * high < bases.len() {
+        let bases = text[first..first + k + w - 1].to_ascii_uppercase();
+        let high = bases.iter().filter(|x| b"GT".contains(x)).count();
+        let left = match (2 * high).cmp(&bases.len()) {
+            Ordering::Less => false,
+            Ordering::Equal => bases <= opposite(&bases),
+            Ordering::Greater => true,
+        };
+        let at = if canonical && !left {
             window.iter().rposition(|x| x == least)
         } else {
             window.iter().position(|x| x == least)
@@ -69,13 +84,12 @@ fn expected(text: &[u8], k: usize, w: usize, canonical: bool) -> Vec<usize> {
     starts
 }
 
-struct Scanners(MinimizerScanner, Option<CanonicalMinimizerScanner>);
+struct Scanners(MinimizerScanner, CanonicalMinimizerScanner);
 
 impl Scanners {
     fn new(k: usize, w: usize) -> Self {
         let canonical = CanonicalMinimizerScanner::new(k, w);
-        assert_eq!(canonical.is_ok(), (k + w).is_multiple_of(2));
-        Self(MinimizerScanner::new(k, w).unwrap(), canonical.ok())
+        Self(MinimizerScanner::new(k, w).unwrap(), canonical.unwrap())
     }
 
     /// Compare all hits of one record with those of `text`, from the loop with lanes
@@ -83,9 +97,7 @@ impl Scanners {
     fn check(&mut self, record: Record<'_>, text: &[u8], want: &[Vec<usize>; 2]) {
         for price in [0, 1 << 16] {
             self.0.0.selector.price = price;
-            if let Some(scanner) = &mut self.1 {
-                scanner.0.selector.price = price;
-            }
+            self.1.0.selector.price = price;
             self.check_loop(record, text, want);
         }
     }
@@ -108,28 +120,21 @@ impl Scanners {
         assert_eq!(starts[0], 7);
         assert_eq!(starts[1..], narrow(&want[0]), "forward, {}", context());
 
-        let Some(scanner) = &mut self.1 else { return };
         let mut starts = Vec::new();
-        scanner.scan(record, |start, key, strand| {
+        self.1.scan(record, |start, key, strand| {
             assert_eq!((key, strand), word(start).canonical());
             starts.push(start);
         });
         assert_eq!(starts, want[1], "canonical, {}", context());
         let mut starts = Vec::new();
-        scanner.positions(record, &mut starts);
+        self.1.positions(record, &mut starts);
         assert_eq!(starts, narrow(&want[1]), "canonical, {}", context());
     }
 
     /// Compare ASCII and packed input with the definition.
     fn check_text(&mut self, text: &[u8]) {
         let (k, w) = (self.0.k(), self.0.w());
-        let want = [
-            expected(text, k, w, false),
-            match self.1 {
-                Some(_) => expected(text, k, w, true),
-                None => Vec::new(),
-            },
-        ];
+        let want = [false, true].map(|canonical| expected(text, k, w, canonical));
         self.check(text.into(), text, &want);
         let packed = PackedDna::encode(text);
         if packed.validity().is_none() {
@@ -244,7 +249,7 @@ fn rank_zero_between_breaks() {
 fn chunks() {
     let mut draw = random(0xc2b2_ae35);
     // The last selects every k-mer.
-    for (k, w) in [(5, 7), (21, 11), (17, 1)] {
+    for (k, w) in [(5, 7), (15, 10), (21, 11), (17, 1)] {
         let mut scanners = Scanners::new(k, w);
         let span = k + w - 1;
         // The longest record for the loop without lanes and one more window.
@@ -283,7 +288,7 @@ fn views_at_every_offset() {
         text
     };
     let whole = PackedDna::encode(&text);
-    for (k, w) in [(3, 3), (15, 11), (21, 11), (32, 2)] {
+    for (k, w) in [(3, 3), (15, 10), (15, 11), (21, 11), (32, 2)] {
         let mut scanners = Scanners::new(k, w);
         for start in 0..12 {
             // With breaks, without them and with breaks right outside.
@@ -293,8 +298,7 @@ fn views_at_every_offset() {
                 204..390 + start,
             ] {
                 let part = &text[range.clone()];
-                let want = [false, true]
-                    .map(|both| expected(part, k, w, both && (k + w).is_multiple_of(2)));
+                let want = [false, true].map(|both| expected(part, k, w, both));
                 scanners.check(whole.view().slice(range).unwrap().into(), part, &want);
             }
         }
@@ -348,7 +352,67 @@ fn both_strands_agree() {
                 reverse.push((text.len() - k - start, key, strand));
             });
             reverse.reverse();
-            assert_eq!(forward, reverse, "k {k}, w {w}");
+            // Only a window that is its own reverse complement can select another
+            // start, with the same key.
+            let mut windows = text.windows(k + w - 1);
+            if !windows.any(|x| opposite(x).eq_ignore_ascii_case(x)) {
+                assert_eq!(forward, reverse, "k {k}, w {w}");
+            }
+            let keys = [forward, reverse].map(|hits| {
+                let mut keys: Vec<_> = hits.into_iter().map(|(_, key, _)| key).collect();
+                keys.dedup();
+                keys
+            });
+            assert_eq!(keys[0], keys[1], "k {k}, w {w}");
+        }
+    }
+}
+
+// As many G and T as A and C, equal k-mers, and a window that differs from its
+// reverse complement in one pair of bases or in none.
+#[test]
+fn draws_at_every_depth() {
+    let mut draw = random(0x52dc_e729);
+    // The comparison takes 32 pairs at a time. Two shapes leave one for the end.
+    for (k, w) in [
+        (1, 2),
+        (4, 5),
+        (15, 10),
+        (16, 49),
+        (3, 64),
+        (5, 62),
+        (19, 50),
+        (31, 100),
+        (5, MAX_W),
+    ] {
+        let mut scanners = Scanners::new(k, w);
+        let half = (k + w - 1) / 2;
+        // Few different k-mers, so that some are equal.
+        for unit in [b"AT", b"AC"] {
+            let mut text: Vec<_> = (0..half).map(|i| unit[i % 2]).collect();
+            text.extend(opposite(&text));
+            assert!(opposite(&text) == text);
+            let mut differ = 0;
+            for depth in 0..=half {
+                for pair in [b"AG", b"GA", b"CT", b"TC"] {
+                    let mut text = text.clone();
+                    if depth < half {
+                        text[depth] = pair[0];
+                        text[2 * half - 1 - depth] = pair[1];
+                    }
+                    let forward = expected(&text, k, w, true);
+                    let mut other = expected(&opposite(&text), k, w, true);
+                    other.iter_mut().for_each(|start| *start = w - 1 - *start);
+                    differ += usize::from(forward != other);
+                    scanners.check_text(&text);
+                    // Next to other windows, in another lane or past the first chunk.
+                    let before = record(&mut draw, 1 + depth % 70, 0);
+                    let after = record(&mut draw, 90, 0);
+                    scanners.check_text(&[before, text, after].concat());
+                }
+            }
+            // The one that is its own reverse complement, if it has equal k-mers.
+            assert!(differ <= 4);
         }
     }
 }
@@ -379,6 +443,26 @@ fn order_is_fixed() {
     let forward = vec![3, 11, 22, 23, 25, 27, 33, 41];
     let canonical = vec![2, 11, 19, 25, 35, 37, 41];
     assert_eq!(starts, [forward, canonical]);
+
+    // An even number of bases per window, with equal k-mers in draws: some take the
+    // leftmost, some the rightmost, some are their own reverse complement.
+    let text = [
+        &b"GATTACACAT"[..],
+        &b"AG".repeat(15),
+        b"CCATTGACC",
+        &b"CT".repeat(14),
+        b"GGAC",
+        &b"AT".repeat(13),
+        b"GCCGTACG",
+    ];
+    let mut starts = Vec::new();
+    CanonicalMinimizerScanner::new(15, 10)
+        .unwrap()
+        .positions(&text.concat(), &mut starts);
+    let canonical = [
+        9, 11, 13, 15, 17, 27, 33, 37, 46, 55, 57, 59, 61, 55, 64, 71, 73, 76, 80, 81, 82, 83, 93,
+    ];
+    assert_eq!(starts, canonical);
 }
 
 #[test]
@@ -394,12 +478,7 @@ fn shapes_are_checked() {
         assert_eq!(canonical(21, w), Some(Error::InvalidWindow { w }));
     }
     assert_eq!(forward(15, 10), None);
-    assert_eq!(canonical(15, 10), Some(Error::EvenWindow { k: 15, w: 10 }));
-    assert!(
-        Error::EvenWindow { k: 15, w: 10 }
-            .to_string()
-            .contains("odd")
-    );
+    assert_eq!(canonical(15, 10), None);
 
     let scanner = CanonicalMinimizerScanner::new(31, 19).unwrap();
     let copy = scanner.clone();

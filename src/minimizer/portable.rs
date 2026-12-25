@@ -3,7 +3,7 @@
 
 use super::lanes::{ROOM, append_each};
 use core::ops::{Add, AddAssign, BitAnd, BitOr, BitXor, Mul, Not, Shl, Shr, Sub};
-use core::ops::{BitAndAssign, ShlAssign, ShrAssign, SubAssign};
+use core::ops::{BitAndAssign, BitOrAssign, ShlAssign, ShrAssign, SubAssign};
 
 #[derive(Clone, Copy, Debug)]
 #[repr(align(32))]
@@ -148,6 +148,56 @@ impl P {
     #[inline(always)]
     pub(super) const fn to_array(self) -> [u16; 8] {
         self.0
+    }
+
+    #[inline(always)]
+    fn zip(mut self, other: Self, f: impl Fn(u16, u16) -> u16) -> Self {
+        for i in 0..8 {
+            self.0[i] = f(self.0[i], other.0[i]);
+        }
+        self
+    }
+
+    /// All ones in equal lanes.
+    #[inline(always)]
+    pub(super) fn simd_eq(self, other: Self) -> Self {
+        self.zip(other, |a, b| u16::from(a == b).wrapping_neg())
+    }
+
+    /// Whether a lane has its highest bit.
+    #[inline(always)]
+    pub(super) fn any(self) -> bool {
+        self.0.iter().fold(0, |any, x| any | x) >> 15 != 0
+    }
+}
+
+impl BitAnd for P {
+    type Output = Self;
+    #[inline(always)]
+    fn bitand(self, other: Self) -> Self {
+        self.zip(other, |a, b| a & b)
+    }
+}
+
+impl Not for P {
+    type Output = Self;
+    #[inline(always)]
+    fn not(self) -> Self {
+        self.zip(self, |a, _| !a)
+    }
+}
+
+impl BitAndAssign for P {
+    #[inline(always)]
+    fn bitand_assign(&mut self, other: Self) {
+        *self = *self & other;
+    }
+}
+
+impl BitOrAssign for P {
+    #[inline(always)]
+    fn bitor_assign(&mut self, other: Self) {
+        *self = self.zip(other, |a, b| a | b);
     }
 }
 

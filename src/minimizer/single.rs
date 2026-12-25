@@ -3,7 +3,7 @@
 //! It takes one step per base. The other loop takes fewer but dearer ones, since
 //! each of its eight stretches reads `k + w - 1` bases before its first window.
 
-use super::lanes::{FLIP, HIGH, LOW, MAX_W, PER, ROOM};
+use super::lanes::{FLIP, HIGH, LOW, MAX_W, PER, ROOM, is_left};
 use crate::dna::PackedDnaView;
 use crate::window::load;
 
@@ -14,7 +14,7 @@ pub(super) type Ring = [[u32; 2]; MAX_W];
 /// Write the positions that the windows of `bases` select, without consecutive
 /// repetitions, and return how many. They count from one, as in the other loop.
 #[inline(never)]
-pub(super) fn select<const STRANDS: usize, const BREAKS: bool>(
+pub(super) fn select<const STRANDS: usize, const BREAKS: bool, const EVEN: bool>(
     bases: PackedDnaView<'_>,
     k: usize,
     w: usize,
@@ -90,7 +90,9 @@ pub(super) fn select<const STRANDS: usize, const BREAKS: bool>(
 
         let [mut position, rightmost] = min::<STRANDS>(least, ring[at]);
         if STRANDS == 2 {
-            if 2 * high < span as u32 {
+            // A draw only matters if the two differ.
+            let draw = EVEN && (2 * high == span as u32) & (position as u16 != !rightmost as u16);
+            if 2 * high < span as u32 || draw && !is_left(bases, first, span) {
                 position = !rightmost;
             }
             if first % 16 == 0 {
