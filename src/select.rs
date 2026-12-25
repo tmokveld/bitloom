@@ -1,0 +1,129 @@
+//! Selects words by the smallest hash in windows of consecutive hashes. This is what
+//! minimizers and syncmers share: the way from a record to chunks of packed bases,
+//! and two loops over the windows of a chunk that give the same results.
+
+use crate::dna::{PackedDna, PackedDnaView, Record};
+use crate::kmer::DnaKmer;
+
+mod lanes;
+#[cfg(not(feature = "simd"))]
+mod portable;
+#[cfg(feature = "simd")]
+mod simd;
+mod single;
+
+#[cfg(test)]
+pub(crate) use lanes::PER;
+pub(crate) use lanes::{CHUNK, MAX_W, Selector};
+
+pub(crate) type Select = fn(&mut Selector, PackedDnaView<'_>, usize, usize, usize);
+
+/// What all scanners have in common.
+pub(crate) struct Scan {
+    /// Number of bases that are hashed together.
+    pub(crate) k: usize,
+    /// Number of hashes in each window.
+    pub(crate) w: usize,
+    /// Number of bases in the word of a hit.
+    word: usize,
+    pub(crate) selector: Selector,
+    /// A chunk of an ASCII record.
+    packed: PackedDna,
+}
+
+/// Another with buffers of its own.
+impl Clone for Scan {
+    fn clone(&self) -> Self {
+        Self::new(self.k, self.w, self.word)
+    }
+}
+
+impl Scan {
+    /// `k` is in `1..=32` and `w` in `1..=MAX_W`. A window has at least `word` bases.
+    pub(crate) fn new(k: usize, w: usize, word: usize) -> Self {
+        Self {
+            k,
+            w,
+            word,
+            selector: Selector::new(),
+            packed: PackedDna::default(),
+        }
+    }
+
+    /// Visit `(bases, first, starts)` for every part of the record. The starts are
+    /// relative to `bases`, which begin at `first`. Add `base` to each.
+    #[inline(always)]
+    fn chunks(
+        &mut self,
+        record: Record<'_>,
+        select: Select,
+        mut visit: impl FnMut(PackedDnaView<'_>, usize, usize, &[u16]),
+    ) {
+        let span = self.k + self.w - 1;
+        let windows = (record.len() + 1).saturating_sub(span);
+        // One past the last start.
+        let mut next = 0usize;
+        let mut first = 0;
+        while first < windows {
+            let count = (windows - first).min(CHUNK);
+            let range = first..first + count + span - 1;
+            let bases = match record {
+                Record::Ascii(text) => {
+                    self.packed.repack(&text[range]);
+                    self.packed.view()
+                }
+                Record::Trusted(text) => {
+                    self.packed.repack_trusted(&text[range]);
+                    self.packed.view()
+                }
+                Record::Packed(view) => view.slice(range).expect("the range is in the record"),
+            };
+            select(
+                &mut self.selector,
+                bases,
+                self.k,
+                self.w,
+                next.saturating_sub(first),
+            );
+            for (base, starts) in self.selector.starts() {
+                visit(bases, first, base, starts);
+                if let Some(x) = starts.last() {
+                    next = (first + 1).wrapping_add(base).wrapping_add(usize::from(*x));
+                }
+            }
+            first += count;
+        }
+    }
+
+    /// Visit the start and the word of every hit.
+    #[inline(always)]
+    pub(crate) fn words(
+        &mut self,
+        record: Record<'_>,
+        select: Select,
+        mut visit: impl FnMut(usize, DnaKmer),
+    ) {
+        let word = self.word;
+        self.chunks(
+            record,
+            select,
+            #[inline(always)]
+            |bases, first, base, starts| {
+                for x in starts {
+                    let at = base.wrapping_add(usize::from(*x));
+                    visit(first + at, bases.word(at, word));
+                }
+            },
+        );
+    }
+
+    #[inline(never)]
+    pub(crate) fn positions(&mut self, record: Record<'_>, select: Select, out: &mut Vec<u32>) {
+        u32::try_from(record.len())
+            .expect("a record with u32 positions has at most u32::MAX bases");
+        self.chunks(record, select, |_, first, base, starts| {
+            let base = first.wrapping_add(base) as u32;
+            out.extend(starts.iter().map(|x| base.wrapping_add(u32::from(*x))));
+        });
+    }
+}

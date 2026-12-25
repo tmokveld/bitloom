@@ -1,8 +1,8 @@
-use super::lanes::{CHUNK, MAX_W, PER};
 use super::{CanonicalMinimizerScanner, Error, MinimizerScanner};
 use crate::dna::{PackedDna, PackedDnaView, Record};
 use crate::kmer::tests::oracle::{opposite, pack, random, record};
 use crate::kmer::{DnaKmer, Strand};
+use crate::select::{CHUNK, MAX_W, PER};
 use core::cmp::Ordering;
 
 /// Every way to hold a word, windows around the size of a vector, and odd and even

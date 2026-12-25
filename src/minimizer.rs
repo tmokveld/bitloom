@@ -47,20 +47,13 @@
 //! The halves of a canonical k-mer can come from different strands. To compute its
 //! hash from a key takes the reverse complement of the key as well.
 
-use crate::dna::{PackedDna, PackedDnaView, Record};
+use crate::dna::Record;
 use crate::kmer::{DnaKmer, Strand};
+use crate::select::{MAX_W, Scan, Selector};
 use core::fmt;
 
-mod lanes;
-#[cfg(not(feature = "simd"))]
-mod portable;
-#[cfg(feature = "simd")]
-mod simd;
-mod single;
 #[cfg(test)]
 mod tests;
-
-use lanes::{CHUNK, MAX_W, Selector};
 
 /// A length or window that a scanner does not support.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,104 +77,14 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-type Select = fn(&mut Selector, PackedDnaView<'_>, usize, usize, usize);
-
-/// What both scanners share.
-struct Scan {
-    k: usize,
-    w: usize,
-    selector: Selector,
-    /// A chunk of an ASCII record.
-    packed: PackedDna,
-}
-
-impl Scan {
-    fn new(k: usize, w: usize) -> Result<Self, Error> {
-        if !(1..=DnaKmer::MAX_K).contains(&k) {
-            return Err(Error::InvalidLength { k });
-        }
-        if !(1..=MAX_W).contains(&w) {
-            return Err(Error::InvalidWindow { w });
-        }
-        Ok(Self {
-            k,
-            w,
-            selector: Selector::new(),
-            packed: PackedDna::default(),
-        })
+fn checked(k: usize, w: usize) -> Result<Scan, Error> {
+    if !(1..=DnaKmer::MAX_K).contains(&k) {
+        return Err(Error::InvalidLength { k });
     }
-
-    /// Visit `(bases, first, starts)` for every part of the record. The starts are
-    /// relative to `bases`, which begin at `first`. Add `base` to each.
-    #[inline(always)]
-    fn chunks(
-        &mut self,
-        record: Record<'_>,
-        select: Select,
-        mut visit: impl FnMut(PackedDnaView<'_>, usize, usize, &[u16]),
-    ) {
-        let span = self.k + self.w - 1;
-        let windows = (record.len() + 1).saturating_sub(span);
-        // One past the last start.
-        let mut next = 0usize;
-        let mut first = 0;
-        while first < windows {
-            let count = (windows - first).min(CHUNK);
-            let range = first..first + count + span - 1;
-            let bases = match record {
-                Record::Ascii(text) => {
-                    self.packed.repack(&text[range]);
-                    self.packed.view()
-                }
-                Record::Trusted(text) => {
-                    self.packed.repack_trusted(&text[range]);
-                    self.packed.view()
-                }
-                Record::Packed(view) => view.slice(range).expect("the range is in the record"),
-            };
-            select(
-                &mut self.selector,
-                bases,
-                self.k,
-                self.w,
-                next.saturating_sub(first),
-            );
-            for (base, starts) in self.selector.starts() {
-                visit(bases, first, base, starts);
-                if let Some(x) = starts.last() {
-                    next = (first + 1).wrapping_add(base).wrapping_add(usize::from(*x));
-                }
-            }
-            first += count;
-        }
+    if !(1..=MAX_W).contains(&w) {
+        return Err(Error::InvalidWindow { w });
     }
-
-    /// Visit every selected k-mer.
-    #[inline(always)]
-    fn words(&mut self, record: Record<'_>, select: Select, mut visit: impl FnMut(usize, DnaKmer)) {
-        let k = self.k;
-        self.chunks(
-            record,
-            select,
-            #[inline(always)]
-            |bases, first, base, starts| {
-                for x in starts {
-                    let at = base.wrapping_add(usize::from(*x));
-                    visit(first + at, bases.word(at, k));
-                }
-            },
-        );
-    }
-
-    #[inline(never)]
-    fn positions(&mut self, record: Record<'_>, select: Select, out: &mut Vec<u32>) {
-        u32::try_from(record.len())
-            .expect("a record with u32 positions has at most u32::MAX bases");
-        self.chunks(record, select, |_, first, base, starts| {
-            let base = first.wrapping_add(base) as u32;
-            out.extend(starts.iter().map(|x| base.wrapping_add(u32::from(*x))));
-        });
-    }
+    Ok(Scan::new(k, w, k))
 }
 
 macro_rules! common {
@@ -189,7 +92,7 @@ macro_rules! common {
         /// A scanner with the same `k` and `w` and buffers of its own.
         impl Clone for $name {
             fn clone(&self) -> Self {
-                Self(Scan::new(self.0.k, self.0.w).expect("both were checked"))
+                Self(self.0.clone())
             }
         }
 
@@ -245,7 +148,7 @@ impl MinimizerScanner {
     /// Returns [`Error::InvalidLength`] if `k` is outside `1..=32` and
     /// [`Error::InvalidWindow`] if `w` is outside `1..=256`.
     pub fn new(k: usize, w: usize) -> Result<Self, Error> {
-        Scan::new(k, w).map(Self)
+        checked(k, w).map(Self)
     }
 
     /// Visit `(start, word)` of every hit.
@@ -311,7 +214,7 @@ impl CanonicalMinimizerScanner {
     /// Returns [`Error::InvalidLength`] if `k` is outside `1..=32` and
     /// [`Error::InvalidWindow`] if `w` is outside `1..=256`.
     pub fn new(k: usize, w: usize) -> Result<Self, Error> {
-        Scan::new(k, w).map(Self)
+        checked(k, w).map(Self)
     }
 
     /// Visit `(start, key, strand)` of every hit, where key and strand are those of

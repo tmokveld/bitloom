@@ -16,13 +16,13 @@ use crate::dna::PackedDnaView;
 use crate::window::load;
 
 /// Largest window.
-pub(super) const MAX_W: usize = 256;
+pub(crate) const MAX_W: usize = 256;
 
 /// Most windows of a stretch. Keeps positions within 16 bits.
-pub(super) const PER: usize = 4096;
+pub(crate) const PER: usize = 4096;
 
 /// Most windows of a chunk.
-pub(super) const CHUNK: usize = 8 * PER;
+pub(crate) const CHUNK: usize = 8 * PER;
 
 /// Positions of a stretch, with room for a whole vector after the last.
 pub(super) const ROOM: usize = PER + 16;
@@ -380,13 +380,13 @@ struct Stretch {
 }
 
 /// Memory to reuse from chunk to chunk, and what the last one gave.
-pub(super) struct Selector {
+pub(crate) struct Selector {
     window: Box<[V; WINDOW]>,
     kept: Box<[[u16; ROOM]; 8]>,
     stretches: [Stretch; 8],
     ring: Box<single::Ring>,
     /// [`PRICE`], which tests change to try both loops.
-    pub(super) price: usize,
+    pub(crate) price: usize,
 }
 
 impl Selector {
@@ -407,7 +407,7 @@ impl Selector {
     /// the start that was selected before them, or zero. That does not count again.
     // Not generic, so that these are compiled once and not for every caller.
     #[inline(never)]
-    pub(super) fn forward(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, next: usize) {
+    pub(crate) fn forward(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, next: usize) {
         if k > 16 {
             self.select::<1, true, false>(bases, k, w, next);
         } else {
@@ -417,7 +417,7 @@ impl Selector {
 
     /// The same for canonical k-mers.
     #[inline(never)]
-    pub(super) fn canonical(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, next: usize) {
+    pub(crate) fn canonical(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, next: usize) {
         // Draws take time to find, so windows without them have a loop of their own.
         match (k > 16, (k + w) % 2 == 1) {
             (true, true) => self.select::<2, true, true>(bases, k, w, next),

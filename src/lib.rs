@@ -18,6 +18,7 @@ pub mod format;
 pub mod hash;
 pub mod kmer;
 pub mod minimizer;
+mod select;
 pub mod spaced;
 mod window;
 
