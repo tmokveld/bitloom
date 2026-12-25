@@ -466,6 +466,11 @@ pub(super) const CLOSED: u8 = 3;
 /// The window itself, if its middle hash is the smallest. There is an odd number.
 pub(super) const OPEN: u8 = 4;
 
+/// How closed finds out that the first hash is the smallest: from the hash itself, or from
+/// the position of the minimum. The second is faster on Apple M5. With AVX2 and without
+/// `simd` it took 1.7 times as long on EPYC 7763 and 9V74 for k-mers above 16 bases.
+const FIRST_HASH: bool = cfg!(all(target_feature = "avx2", not(feature = "simd")));
+
 /// Whether what is selected is the window and not one of its k-mers.
 pub(super) const fn is_whole(rule: u8) -> bool {
     matches!(rule, CLOSED | OPEN)
@@ -736,9 +741,10 @@ impl Selector {
         let bases = Bases::new(view, starts, &mut short);
         let window = Window::new(&mut self.window, address, w);
         let mut steps = Steps::<STRANDS, 1, LONG, BREAKS>::new(bases, k, window, span);
-        // The last elements, for the one in the middle of a window.
-        let mut recent = [V::ZERO; 16];
-        let back = w / 2;
+        // The last elements. A window needs its middle one for open and can need its first
+        // for closed.
+        let mut recent = [V::ZERO; 32];
+        let back = if RULE == OPEN { w / 2 } else { w - 1 };
         // The window, with one for the first.
         let mut start = ONE;
 
@@ -754,7 +760,7 @@ impl Selector {
                 next = steps.load(t);
             }
             let (x, _) = steps.kmer(&mut next);
-            recent[t % 16] = x;
+            recent[t % 32] = x;
         }
 
         let mut n = [0; 8];
@@ -765,14 +771,19 @@ impl Selector {
                 let mut out = [P::ZERO; 8];
                 for (i, out) in out.iter_mut().enumerate() {
                     let (x, [least]) = steps.kmer(&mut next);
-                    let mut hit = if RULE == OPEN {
-                        let t = span - 1 + done + i;
+                    let t = span - 1 + done + i;
+                    let hit = if RULE == OPEN || FIRST_HASH {
                         // Compilers can miss vectors if the element is stored first.
-                        let hit = same_hash(recent[(t - back) % 16], least);
-                        recent[t % 16] = x;
+                        let hit = same_hash(recent[(t - back) % 32], least);
+                        recent[t % 32] = x;
                         hit
                     } else {
-                        (least & POSITION).simd_eq(start) | same_hash(x, least)
+                        (least & POSITION).simd_eq(start)
+                    };
+                    let mut hit = if RULE == CLOSED {
+                        hit | same_hash(x, least)
+                    } else {
+                        hit
                     };
                     if BREAKS {
                         // After a break the minimum is zero, and that can be a hash as well.
