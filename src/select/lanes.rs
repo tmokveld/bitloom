@@ -628,11 +628,13 @@ impl Selector {
         let window = Window::new(&mut self.window, address, w);
         let mut steps = Steps::<STRANDS, STRANDS, LONG, BREAKS>::new(bases, k, window, span);
 
-        // Everything before the first complete window. With a loop of its own for the
-        // bases before the first k-mer, compilers can miss vectors in both.
+        // Everything before the first complete window. Without `simd` in one loop, because
+        // compilers can miss vectors in two. With it, two make the main loop better on SSE2.
+        let first = if cfg!(feature = "simd") { k - 1 } else { 0 };
+        steps.skip(first);
         let mut next = V::ZERO;
-        for t in 0..span - 1 {
-            if t % 16 == 0 {
+        for t in first..span - 1 {
+            if (t - first) % 16 == 0 {
                 next = steps.load(t);
             }
             if t + 1 < k {
