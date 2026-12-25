@@ -93,26 +93,40 @@ impl<F: Format> CodeScanner<F> {
     /// ```
     #[inline(always)]
     pub fn specialize<R>(self, run: impl FnOnce(Self) -> R) -> R {
-        // Without optimization, the frame would hold the buffers of all
-        // copies at once, more than the stack of a thread.
+        // Without optimization, copies cost time to compile and gain nothing.
         #[cfg(debug_assertions)]
         return run(self);
         #[cfg(not(debug_assertions))]
         self.select(run)
     }
 
+    /// The caller may be compiled without optimization even if this crate is
+    /// not, as a doc test is with `--release`. One frame with the buffers of all
+    /// copies would then be larger than the stack of a thread. So each copy is a
+    /// function of its own, called through a pointer. A direct call is not
+    /// enough: optimizing this crate can inline it before the caller is compiled.
+    /// An optimized caller inlines the copies all the same.
     #[cfg(not(debug_assertions))]
     #[inline(always)]
     fn select<R>(self, run: impl FnOnce(Self) -> R) -> R {
         macro_rules! select {
             ($($k:literal)*) => {
                 match self.k {
-                    $($k => run(Self::with_k($k)),)*
+                    $($k => {
+                        let copy: fn(_) -> R = Self::copy::<$k, R>;
+                        copy(run)
+                    })*
                     _ => unreachable!("k was checked"),
                 }
             };
         }
         select!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    fn copy<const K: u8, R>(run: impl FnOnce(Self) -> R) -> R {
+        run(Self::with_k(K))
     }
 
     /// Visit `(start, code)` for every window without a break, in

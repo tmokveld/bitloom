@@ -68,6 +68,8 @@ jobs:
       - run: rustup toolchain install 1.91.1 --profile minimal
       - run: cargo +1.91.1 test --locked
       - run: cargo +1.91.1 test --locked --features simd
+      # Doc tests are not optimized, but the crate is. The stack is that of a thread.
+      - run: ulimit -s 2048 && cargo +1.91.1 test --locked --release --doc
       - run: cargo +1.91.1 check --locked --manifest-path tools/kmer-bench/Cargo.toml --all-targets
 
   wasm:
