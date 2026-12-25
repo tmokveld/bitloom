@@ -31,7 +31,7 @@ pub(crate) use ahead::{Windows, bases};
 pub(crate) use lanes::least;
 pub(crate) use short::{Aligned, SHORT, short};
 use source::Bases;
-pub(crate) use source::block;
+pub(crate) use source::{block, load};
 pub(crate) use words::{SCALAR, buffered, payload, unbuffered};
 
 /// Starts per tile. A window of 32 bases at the last one needs 63.

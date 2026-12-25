@@ -15,6 +15,8 @@
 //! ```
 
 use crate::format::{AcgtMsb, Format};
+use crate::kmer::DnaKmer;
+use crate::window::load;
 use core::ops::Range;
 
 mod codes;
@@ -472,6 +474,29 @@ impl<'a> PackedDnaView<'a> {
     #[inline]
     pub(crate) fn planes(self) -> (&'a [u8], &'a [u8], usize, usize) {
         (self.payload, self.validity, self.dp.into(), self.dv.into())
+    }
+
+    /// Whether all bases are valid.
+    pub(crate) fn is_unbroken(self) -> bool {
+        // The bits in use of the first and the last byte.
+        let end = usize::from(self.dv) + self.len;
+        let (low, high) = (u8::MAX << self.dv, u8::MAX >> (end.wrapping_neg() % 8));
+        match self.validity {
+            [] => true,
+            [flags] => !flags & low & high == 0,
+            [first, flags @ .., last] => {
+                let all = flags.iter().fold(u8::MAX, |all, flags| all & flags);
+                !first & low == 0 && !last & high == 0 && all == u8::MAX
+            }
+        }
+    }
+
+    /// The `k` bases from `start` on, which must be in this interval.
+    #[inline(always)]
+    pub(crate) fn word(self, start: usize, k: usize) -> DnaKmer {
+        let bit = usize::from(self.dp) + 2 * start;
+        let bytes = u128::from_be_bytes(load(self.payload, bit / 8));
+        DnaKmer::of((bytes << (bit % 8) >> (128 - 2 * k)) as u64, k)
     }
 
     /// Number of positions in this interval, including breaks.

@@ -170,6 +170,13 @@ impl DnaKmer {
         Ok(Self { bits, k: length })
     }
 
+    /// A word whose length and padding are known to be right.
+    #[inline(always)]
+    pub(crate) fn of(bits: u64, k: usize) -> Self {
+        debug_assert!(Self::from_bits(bits, k).is_ok());
+        Self { bits, k: k as u8 }
+    }
+
     /// Number of bases, including leading A bases.
     pub fn k(self) -> usize {
         self.k as usize

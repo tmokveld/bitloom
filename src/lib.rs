@@ -16,6 +16,7 @@ pub mod dna;
 pub mod format;
 pub mod hash;
 pub mod kmer;
+pub mod minimizer;
 pub mod spaced;
 mod window;
 

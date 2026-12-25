@@ -174,9 +174,9 @@ pub(crate) fn block(record: Record<'_>, pos: usize) -> ([u8; 32], u128) {
     }
 }
 
-// The next N bytes, with zeros past the end.
+/// The next N bytes, with zeros past the end.
 #[inline(always)]
-fn load<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+pub(crate) fn load<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
     let rest = bytes.get(at..).unwrap_or_default();
     if let Some(full) = rest.first_chunk() {
         return *full;
