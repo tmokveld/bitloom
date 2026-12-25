@@ -3,7 +3,7 @@
 [![CI](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Bitloom is a Rust library for **packed DNA sequences, k-mers and spaced seeds**. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
+Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds and minimizers**. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
 
 ## Rust API
 
@@ -63,7 +63,7 @@ fn main() -> Result<(), Error> {
 
 Enable `features = ["simd"]` on the dependency to use vector instructions through `wide`. They are selected at compile time (AArch64 NEON, x86 SSE2 and later, or WebAssembly SIMD128). `bitloom::backend()` names the choice. On x86-64, builds with BMI2, such as those for `target-cpu=x86-64-v3`, also use its PEXT instruction through `safe_arch`, for scans of masks with spans up to 32. This is the only choice made at run time: AMD CPUs before Zen 3 have a slow PEXT, and use vectors instead. Results do not depend on any of this.
 
-It speeds up packing, scans of ASCII records and spaced masks, on AArch64 as well as on x86-64. Scans of packed records for contiguous k-mers gain little from it. Builds for x86-64 are limited to SSE2 by default. Pass `-C target-cpu=x86-64-v3` or `native` to allow AVX2, with which packing is a few times faster again.
+It speeds up packing, minimizers and scans of ASCII records and spaced masks, on AArch64 as well as on x86-64. Scans of packed records for contiguous k-mers gain little from it. Builds for x86-64 are limited to SSE2 by default. Pass `-C target-cpu=x86-64-v3` or `native` to allow AVX2, with which packing is a few times faster again.
 
 For short-circuiting or resumable processing, prefer `DnaKmers`.
 
@@ -115,6 +115,33 @@ fn main() -> Result<(), Error> {
     Ok(())
 }
 ```
+
+### Minimizers
+
+From each window of `w` consecutive k-mers, a minimizer scan selects the one with the smallest hash. About 2 in every `w + 1` k-mers remain, yet two records that share `k + w - 1` valid bases always share a selected k-mer. `MinimizerScanner` reads one strand. `CanonicalMinimizerScanner` selects the same keys from a record and its reverse complement.
+
+```rust
+use bitloom::kmer::Strand;
+use bitloom::minimizer::{CanonicalMinimizerScanner, Error};
+
+fn main() -> Result<(), Error> {
+    let read = b"ACGTGCTCAGAGACTCAGAGGA";
+    let mut scanner = CanonicalMinimizerScanner::new(5, 7)?;
+    let mut hits = Vec::new();
+    scanner.scan(read, |pos, key, strand| hits.push((pos, key.to_string(), strand)));
+    assert_eq!(hits[0], (2, "AGCAC".into(), Strand::Reverse));
+
+    let mut starts = Vec::new();
+    scanner.positions(read, &mut starts);
+    assert_eq!(starts, [2, 9, 15, 17]);
+    Ok(())
+}
+```
+
+- **Hits:** A k-mer that several windows in a row select is one hit. A window with a break selects nothing, and neither does a record with fewer than `k + w - 1` bases.
+- **Order:** The documentation of the `minimizer` module defines the hash and how ties are settled. Both are part of the interface, so selected k-mers can be stored. The two scanners select different k-mers: use one of them, with the same `k` and `w`, for everything you compare.
+- **Canonical k-mers:** `k + w` must be even. Starts can go back and the same start can come again, which is rare outside of repeats.
+- **Scanners:** They reuse buffers and take `&mut self`. Give each thread a clone. If you need only the starts, `positions` is faster than `scan`.
 
 ## Reusable DNA records
 
