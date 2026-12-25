@@ -27,6 +27,11 @@ impl V {
     }
 
     #[inline(always)]
+    pub(super) const fn to_array(self) -> [u32; 8] {
+        self.0
+    }
+
+    #[inline(always)]
     fn zip(mut self, other: Self, f: impl Fn(u32, u32) -> u32) -> Self {
         for i in 0..8 {
             self.0[i] = f(self.0[i], other.0[i]);
@@ -121,6 +126,13 @@ impl BitAndAssign for V {
     #[inline(always)]
     fn bitand_assign(&mut self, other: Self) {
         *self = *self & other;
+    }
+}
+
+impl BitOrAssign for V {
+    #[inline(always)]
+    fn bitor_assign(&mut self, other: Self) {
+        *self = *self | other;
     }
 }
 

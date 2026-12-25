@@ -346,6 +346,25 @@ fn settle(bases: PackedDnaView<'_>, first: [usize; 8], span: usize, tied: &[P; 8
     }
 }
 
+/// Whether draws are looked for in 32 bits. With AVX2 and without `simd`, compilers cut
+/// elements to positions one by one if there is more than one row to keep.
+const WIDE: bool = cfg!(all(target_feature = "avx2", not(feature = "simd")));
+
+/// [`settle`] for [`WIDE`], from the leftmost minima and the leads.
+#[cold]
+#[inline(never)]
+fn settle_wide(
+    bases: PackedDnaView<'_>,
+    first: [usize; 8],
+    span: usize,
+    left: &[V; 8],
+    lead: &[V; 8],
+    out: &mut [P],
+) {
+    let tied = |i: usize| positions(left[i] & lead[i].simd_eq(V::ZERO));
+    settle(bases, first, span, &core::array::from_fn(tied), out);
+}
+
 /// What a step carries to the next. A step takes one base in each lane, which ends
 /// a k-mer and a window.
 struct Steps<'a, const STRANDS: usize, const N: usize, const LONG: bool, const BREAKS: bool> {
@@ -674,13 +693,17 @@ impl Selector {
                 // In windows with an even number of bases also the leftmost minima, and
                 // what decides between the two.
                 let (mut left, mut lead) = ([P::ZERO; 8], [P::ZERO; 8]);
+                // The same and the chosen ones for `WIDE`.
+                let [mut lefts, mut leads, mut choices] = [[V::ZERO; 8]; 3];
                 for i in 0..8 {
                     let (_, least) = steps.kmer(&mut next);
                     let mut chosen = least[0];
                     if STRANDS == 2 {
                         let leftmost: V = V::ZERO - (steps.lead >> 31);
                         chosen = leftmost.bitselect(chosen, turn_back::<BREAKS>(least[1]));
-                        if RULE == DRAW {
+                        if RULE == DRAW && WIDE {
+                            (lefts[i], leads[i], choices[i]) = (least[0], steps.lead, chosen);
+                        } else if RULE == DRAW {
                             left[i] = positions(least[0]);
                             lead[i] = positions(steps.lead);
                         }
@@ -690,7 +713,18 @@ impl Selector {
                     out[i] = positions(chosen);
                 }
                 if done < per {
-                    if RULE == DRAW {
+                    if RULE == DRAW && WIDE {
+                        let mut any = V::ZERO;
+                        for i in 0..8 {
+                            // The upper half of a rightmost minimum has no meaning.
+                            let same = ((lefts[i] ^ choices[i]) & POSITION).simd_eq(V::ZERO);
+                            any |= leads[i].simd_eq(V::ZERO) & !same;
+                        }
+                        if any.to_array().iter().fold(0, |any, x| any | x) != 0 {
+                            let (rows, first) = ((per - done).min(8), start.map(|x| x + done));
+                            settle_wide(view, first, span, &lefts, &leads, &mut out[..rows]);
+                        }
+                    } else if RULE == DRAW {
                         // A draw only matters if the two differ.
                         let mut any = P::ZERO;
                         let mut tied = [P::ZERO; 8];
