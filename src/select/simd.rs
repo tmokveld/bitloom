@@ -91,7 +91,7 @@ fn keep(x: P, drop: u8, out: &mut [u16; ROOM], n: usize) -> usize {
 
 /// See [`append_each`].
 #[inline(always)]
-pub(super) fn append_columns<const BREAKS: bool>(
+pub(super) fn append_columns<const REPEATS: bool, const ZEROS: bool>(
     last: P,
     rows: [P; 8],
     out: &mut [[u16; ROOM]; 8],
@@ -99,7 +99,7 @@ pub(super) fn append_columns<const BREAKS: bool>(
 ) {
     if cfg!(all(target_feature = "sse2", not(target_feature = "ssse3"))) {
         // There is no instruction for the shuffle in `keep`.
-        return append_each::<BREAKS>(last.to_array(), rows.map(|x| x.to_array()), out, n);
+        return append_each::<REPEATS, ZEROS>(last.to_array(), rows.map(|x| x.to_array()), out, n);
     }
     // Comparing rows finds the repetitions of all columns at once.
     const BITS: [P; 8] = {
@@ -115,8 +115,11 @@ pub(super) fn append_columns<const BREAKS: bool>(
     let mut before = last;
     let mut i = 0;
     while i < 8 {
-        let mut same = before.simd_eq(rows[i]);
-        if BREAKS {
+        let mut same = P::ZERO;
+        if REPEATS {
+            same = before.simd_eq(rows[i]);
+        }
+        if ZEROS {
             same |= rows[i].simd_eq(P::ZERO);
         }
         drop |= same & BITS[i];

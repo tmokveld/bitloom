@@ -274,6 +274,13 @@ impl<'a, const N: usize> Window<'a, N> {
     }
 }
 
+/// All ones where the upper halves are equal.
+#[inline(always)]
+fn same_hash(a: V, b: V) -> V {
+    let gap: V = (a ^ b) >> 16;
+    gap.simd_eq(V::ZERO)
+}
+
 /// The element that prefers the rightmost position. Zero remains zero, so the
 /// position is negated with `BREAKS` and not only complemented.
 #[inline(always)]
@@ -291,11 +298,11 @@ fn turn_back<const BREAKS: bool>(x: V) -> V {
     if BREAKS { V::ZERO - x } else { !x }
 }
 
-/// Append each column of `rows` to its own output, without values that equal the
-/// one before. That of the first row is in `last`. With `BREAKS` zeros are left
-/// out too. This goes value by value. The vectors have a version of their own.
+/// Append each column of `rows` to its own output. `REPEATS` leaves out values that
+/// equal the one before, which is in `last` for the first row, and `ZEROS` leaves out
+/// zeros. This goes value by value. The vectors have a version of their own.
 #[inline(always)]
-pub(super) fn append_each<const BREAKS: bool>(
+pub(super) fn append_each<const REPEATS: bool, const ZEROS: bool>(
     last: [u16; 8],
     rows: [[u16; 8]; 8],
     out: &mut [[u16; ROOM]; 8],
@@ -307,7 +314,7 @@ pub(super) fn append_each<const BREAKS: bool>(
         for row in &rows {
             let x = row[lane];
             out[lane][end] = x;
-            end += usize::from(x != before && !(BREAKS && x == 0));
+            end += usize::from(!(REPEATS && x == before) && !(ZEROS && x == 0));
             before = x;
         }
         n[lane] = end;
@@ -390,6 +397,18 @@ impl<'a, const STRANDS: usize, const N: usize, const LONG: bool, const BREAKS: b
         hash
     }
 
+    /// Take the first `n` bases.
+    #[inline(always)]
+    fn skip(&mut self, n: usize) {
+        let mut next = V::ZERO;
+        for t in 0..n {
+            if t % 16 == 0 {
+                next = self.load(t);
+            }
+            self.base(&mut next);
+        }
+    }
+
     /// Take a base and add the k-mer that it ends to the window. Returns the element
     /// of the k-mer and the minima.
     #[inline(always)]
@@ -405,20 +424,6 @@ impl<'a, const STRANDS: usize, const N: usize, const LONG: bool, const BREAKS: b
             element[1] = turn::<BREAKS>(x);
         }
         (x, self.window.push(element))
-    }
-
-    /// The same for the windows of syncmers. Returns the position of the leftmost
-    /// minimum, zero after a break, and whether the k-mer has the smallest hash too.
-    #[inline(always)]
-    fn part(&mut self, bases: &mut V) -> (P, P) {
-        let (x, least) = self.kmer(bases);
-        let first = positions(least[0]);
-        let mut last = positions((x ^ least[0]) >> 16).simd_eq(P::ZERO);
-        if BREAKS {
-            // After a break the minimum is zero, and that can be a hash as well.
-            last &= !first.simd_eq(P::ZERO);
-        }
-        (first, last)
     }
 }
 
@@ -703,7 +708,7 @@ impl Selector {
                         let end = out[per - done - 1];
                         out[per - done..].fill(end);
                     }
-                    append_columns::<BREAKS>(last, out, &mut self.kept, &mut n);
+                    append_columns::<true, BREAKS>(last, out, &mut self.kept, &mut n);
                     last = out[7];
                 }
                 done += 8;
@@ -724,68 +729,67 @@ impl Selector {
         let span = k + w - 1;
         let windows = view.len() + 1 - span;
         assert!((1..=CHUNK).contains(&windows) && w <= 32);
-        let (per, start) = cut(windows);
+        let (per, starts) = cut(windows);
         let mut short = [[0; 8]; 2];
-        let bases = Bases::new(view, start, &mut short);
-        // The middle hash is the smallest if it is so among those up to it and among
-        // those from it on. So open looks at windows of half the size.
-        let half = if RULE == OPEN { w.div_ceil(2) } else { w };
-        let window = Window::new(&mut self.window, address, half);
+        let bases = Bases::new(view, starts, &mut short);
+        let window = Window::new(&mut self.window, address, w);
         let mut steps = Steps::<STRANDS, 1, LONG, BREAKS>::new(bases, k, window, span);
-        // For the last 16 of these, whether the last hash was the smallest.
-        let mut ends = P::ZERO;
-        let middle = P::splat(1 << (half - 1).min(15));
+        // The last elements, for the one in the middle of a window.
+        let mut recent = [V::ZERO; 16];
+        let back = w / 2;
+        // The window, with one for the first.
+        let mut start = ONE;
 
-        // As in the other loop.
+        // Everything before the first complete window. Without `simd` a condition as in the
+        // other loop can cost vectors too. So this also takes k-mers that are not whole,
+        // with positions up to zero. They leave the window before it is complete.
+        let first = if cfg!(feature = "simd") { k - 1 } else { 0 };
+        steps.skip(first);
+        steps.position = fill((first as u32 + 2).wrapping_sub(k as u32));
         let mut next = V::ZERO;
-        for t in 0..span - 1 {
-            if t % 16 == 0 {
+        for t in first..span - 1 {
+            if (t - first) % 16 == 0 {
                 next = steps.load(t);
             }
-            if t + 1 < k {
-                steps.base(&mut next);
-            } else {
-                let (_, last) = steps.part(&mut next);
-                ends = ends + ends - last;
-            }
+            let (x, _) = steps.kmer(&mut next);
+            recent[t % 16] = x;
         }
 
         let mut n = [0; 8];
-        let mut last = P::ZERO;
         let mut done = 0;
         while done < per {
             let mut next = steps.load(span - 1 + done);
             for _ in 0..2 {
-                // In one loop with the rest, compilers can miss vectors for open.
-                let (mut firsts, mut lasts) = ([P::ZERO; 8], [P::ZERO; 8]);
-                for i in 0..8 {
-                    (firsts[i], lasts[i]) = steps.part(&mut next);
-                }
                 let mut out = [P::ZERO; 8];
-                for i in 0..8 {
-                    let start = done + i + 1;
-                    let hit = if RULE == OPEN {
-                        ends = ends + ends - lasts[i];
-                        firsts[i].simd_eq(P::splat((start + half - 1) as u16))
-                            & (ends & middle).simd_eq(middle)
+                for (i, out) in out.iter_mut().enumerate() {
+                    let (x, [least]) = steps.kmer(&mut next);
+                    let mut hit = if RULE == OPEN {
+                        let t = span - 1 + done + i;
+                        // Compilers can miss vectors if the element is stored first.
+                        let hit = same_hash(recent[(t - back) % 16], least);
+                        recent[t % 16] = x;
+                        hit
                     } else {
-                        firsts[i].simd_eq(P::splat(start as u16)) | lasts[i]
+                        (least & POSITION).simd_eq(start) | same_hash(x, least)
                     };
-                    out[i] = P::splat(start as u16) & hit;
+                    if BREAKS {
+                        // After a break the minimum is zero, and that can be a hash as well.
+                        hit &= !least.simd_eq(V::ZERO);
+                    }
+                    *out = positions(start & hit);
+                    start += ONE;
                 }
                 if done < per {
                     if per - done < 8 {
-                        // Windows past the last one repeat it.
-                        let end = out[per - done - 1];
-                        out[per - done..].fill(end);
+                        // There are no windows past the last one.
+                        out[per - done..].fill(P::ZERO);
                     }
-                    // Zeros stand for windows that are not kept.
-                    append_columns::<true>(last, out, &mut self.kept, &mut n);
-                    last = out[7];
+                    // Zeros stand for windows that are not kept. The others differ.
+                    append_columns::<false, true>(P::ZERO, out, &mut self.kept, &mut n);
                 }
                 done += 8;
             }
         }
-        self.stretches = stretches(per, start, n);
+        self.stretches = stretches(per, starts, n);
     }
 }

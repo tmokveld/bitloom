@@ -142,11 +142,6 @@ impl P {
     pub(super) const ZERO: Self = Self([0; 8]);
 
     #[inline(always)]
-    pub(super) const fn splat(x: u16) -> Self {
-        Self([x; 8])
-    }
-
-    #[inline(always)]
     pub(super) const fn from_array(x: [u16; 8]) -> Self {
         Self(x)
     }
@@ -215,11 +210,11 @@ pub(super) fn positions(x: V) -> P {
 
 /// See [`append_each`].
 #[inline(always)]
-pub(super) fn append_columns<const BREAKS: bool>(
+pub(super) fn append_columns<const REPEATS: bool, const ZEROS: bool>(
     last: P,
     rows: [P; 8],
     out: &mut [[u16; ROOM]; 8],
     n: &mut [usize; 8],
 ) {
-    append_each::<BREAKS>(last.0, rows.map(|x| x.0), out, n);
+    append_each::<REPEATS, ZEROS>(last.0, rows.map(|x| x.0), out, n);
 }
