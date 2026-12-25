@@ -234,7 +234,7 @@ macro_rules! common {
 /// Among k-mers of equal rank the leftmost counts, so the starts of hits always
 /// increase. See the [module](self) for the order and for what is a hit.
 ///
-/// The scanner reuses about 110 kB of buffers from record to record. Give each
+/// The scanner reuses about 100 kB of buffers from record to record. Give each
 /// thread a clone. The `simd` feature makes scans faster and does not change the
 /// hits.
 pub struct MinimizerScanner(Scan);
