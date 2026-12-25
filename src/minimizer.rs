@@ -24,9 +24,9 @@
 //! select is one hit. A window with a break selects nothing. Neither does a record
 //! with fewer than `k + w - 1` bases, or a part of one between breaks.
 //!
-//! Every window decides by itself, also between equal k-mers. So a tandem repeat with
-//! a unit of up to `w` bases keeps at least one k-mer per unit, and a run of one base
-//! keeps all of them.
+//! Every window decides by itself, also between equal k-mers. So in a tandem repeat
+//! that is longer than a window, with a unit of up to `w` bases, at least one k-mer
+//! per unit is selected. In a run of one base every window selects another k-mer.
 //!
 //! # Order
 //!
@@ -265,8 +265,8 @@ impl MinimizerScanner {
 /// is slightly faster.
 ///
 /// A window that is its own reverse complement, such as `ATATAT`, looks the same from
-/// both strands. The key it selects is the same too, but its start is not mirrored,
-/// and the key can come a different number of times in a row.
+/// both strands. The key it selects is the same too, but its start need not be
+/// mirrored, and the key can come a different number of times in a row.
 ///
 /// **Starts can go back, and a start can come again.** Both need k-mers of equal
 /// rank and are rare outside of repeats. Sort the starts and remove duplicates if
