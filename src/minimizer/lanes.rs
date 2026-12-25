@@ -230,6 +230,29 @@ fn turn_back<const BREAKS: bool>(x: V) -> V {
     if BREAKS { V::ZERO - x } else { !x }
 }
 
+/// Append each column of `rows` to its own output, without values that equal the
+/// one before. That of the first row is in `last`. With `BREAKS` zeros are left
+/// out too. This goes value by value. The vectors have a version of their own.
+#[inline(always)]
+pub(super) fn append_each<const BREAKS: bool>(
+    last: [u16; 8],
+    rows: [[u16; 8]; 8],
+    out: &mut [[u16; ROOM]; 8],
+    n: &mut [usize; 8],
+) {
+    for lane in 0..8 {
+        let mut before = last[lane];
+        let mut end = n[lane];
+        for row in &rows {
+            let x = row[lane];
+            out[lane][end] = x;
+            end += usize::from(x != before && !(BREAKS && x == 0));
+            before = x;
+        }
+        n[lane] = end;
+    }
+}
+
 /// What a step carries to the next. A step takes one base in each lane, which ends
 /// a k-mer and a window.
 struct Steps<'a, const STRANDS: usize, const LONG: bool, const BREAKS: bool> {

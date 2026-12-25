@@ -1,6 +1,6 @@
 //! Eight lanes at once, with the `simd` feature.
 
-use super::lanes::ROOM;
+use super::lanes::{ROOM, append_each};
 use wide::{u8x16, u16x8, u32x8};
 
 pub(super) type V = u32x8;
@@ -89,9 +89,7 @@ fn keep(x: P, drop: u8, out: &mut [u16; ROOM], n: usize) -> usize {
     n + usize::from(KEPT[usize::from(drop)])
 }
 
-/// Append each column of `rows` to its own output, without values that equal the
-/// one before. That of the first row is in `last`. With `BREAKS` zeros are left
-/// out too.
+/// See [`append_each`].
 #[inline(always)]
 pub(super) fn append_columns<const BREAKS: bool>(
     last: P,
@@ -99,6 +97,10 @@ pub(super) fn append_columns<const BREAKS: bool>(
     out: &mut [[u16; ROOM]; 8],
     n: &mut [usize; 8],
 ) {
+    if cfg!(all(target_feature = "sse2", not(target_feature = "ssse3"))) {
+        // There is no instruction for the shuffle in `keep`.
+        return append_each::<BREAKS>(last.to_array(), rows.map(|x| x.to_array()), out, n);
+    }
     // Comparing rows finds the repetitions of all columns at once.
     const BITS: [P; 8] = {
         let mut bits = [P::from_array([0; 8]); 8];

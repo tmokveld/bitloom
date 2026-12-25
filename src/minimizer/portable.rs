@@ -1,7 +1,7 @@
 //! Eight lanes at once for builds without the `simd` feature. Compilers turn
 //! most of this into vectors.
 
-use super::lanes::ROOM;
+use super::lanes::{ROOM, append_each};
 use core::ops::{Add, AddAssign, BitAnd, BitOr, BitXor, Mul, Not, Shl, Shr, Sub};
 use core::ops::{BitAndAssign, ShlAssign, ShrAssign, SubAssign};
 
@@ -157,9 +157,7 @@ pub(super) fn positions(x: V) -> P {
     P(x.0.map(|x| x as u16))
 }
 
-/// Append each column of `rows` to its own output, without values that equal the
-/// one before. That of the first row is in `last`. With `BREAKS` zeros are left
-/// out too.
+/// See [`append_each`].
 #[inline(always)]
 pub(super) fn append_columns<const BREAKS: bool>(
     last: P,
@@ -167,15 +165,5 @@ pub(super) fn append_columns<const BREAKS: bool>(
     out: &mut [[u16; ROOM]; 8],
     n: &mut [usize; 8],
 ) {
-    for lane in 0..8 {
-        let mut before = last.0[lane];
-        let mut end = n[lane];
-        for row in &rows {
-            let x = row.0[lane];
-            out[lane][end] = x;
-            end += usize::from(x != before && !(BREAKS && x == 0));
-            before = x;
-        }
-        n[lane] = end;
-    }
+    append_each::<BREAKS>(last.0, rows.map(|x| x.0), out, n);
 }
