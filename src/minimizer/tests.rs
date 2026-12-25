@@ -1,7 +1,8 @@
 use super::{CanonicalMinimizerScanner, Error, MinimizerScanner};
 use crate::dna::{PackedDna, PackedDnaView, Record};
-use crate::kmer::tests::oracle::{opposite, pack, random, record};
+use crate::kmer::tests::oracle::{opposite, random, record};
 use crate::kmer::{DnaKmer, Strand};
+use crate::select::oracle::{planes, rank, repeats};
 use crate::select::{CHUNK, MAX_W, PER};
 use core::cmp::Ordering;
 
@@ -32,32 +33,8 @@ const SHAPES: [(usize, usize); 22] = [
     (32, 32),
 ];
 
-// The definition from the module documentation. Hashes come from the spelling of
-// each k-mer, windows are searched one by one. Nothing here is shared with the
-// loop, not even the constants.
-fn rank(halves: [u64; 2]) -> u64 {
-    let modulus = 1u64 << 32;
-    let [low, high] = halves;
-    let x = (low ^ 0x5bd1_e995) * 0x9e37_79b1 % modulus;
-    ((x ^ high) * 0x85eb_ca77 % modulus) >> 16
-}
-
-/// The code of a spelling as its last 16 bases and those before.
-fn halves(bases: &[u8]) -> Option<[u64; 2]> {
-    let (high, low) = bases.split_at(bases.len().saturating_sub(16));
-    Some([pack(low)?, pack(high)?])
-}
-
 fn expected(text: &[u8], k: usize, w: usize, canonical: bool) -> Vec<usize> {
-    let rank = |bases: &[u8]| {
-        let mut x = halves(bases)?;
-        if canonical {
-            let y = halves(&opposite(bases))?;
-            x = [x[0].min(y[0]), x[1].min(y[1])];
-        }
-        Some(rank(x))
-    };
-    let ranks: Vec<_> = text.windows(k).map(rank).collect();
+    let ranks: Vec<_> = text.windows(k).map(|x| rank(x, canonical)).collect();
     let mut starts: Vec<usize> = Vec::new();
     for (first, window) in ranks.windows(w).enumerate() {
         let Some(window) = window.iter().copied().collect::<Option<Vec<_>>>() else {
@@ -142,20 +119,6 @@ impl Scanners {
         }
         self.check((&packed).into(), text, &want);
     }
-}
-
-/// Texts with many equal ranks: runs of one base and tandem repeats.
-fn repeats(draw: &mut impl FnMut() -> usize, len: usize) -> Vec<u8> {
-    let mut text = record(draw, len, 0);
-    let mut start = 0;
-    while start < len {
-        let (unit, end) = (1 + draw() % 9, len.min(start + 20 + draw() % 200));
-        for i in start + unit..end {
-            text[i] = text[i - unit];
-        }
-        start = end + draw() % 50;
-    }
-    text
 }
 
 #[test]
@@ -302,24 +265,12 @@ fn views_at_every_offset() {
                 scanners.check(whole.view().slice(range).unwrap().into(), part, &want);
             }
         }
-        // Planes with origins of their own, a pair across two bytes, other digits
-        // under clear flags and set bits around the view.
+        // Planes with origins of their own.
         let part = &text[150..330];
         let want = [false, true].map(|both| expected(part, k, w, both));
         for dp in 0..8 {
             for dv in 0..8 {
-                let mut payload = vec![u8::MAX; (dp + 2 * part.len()).div_ceil(8)];
-                let mut validity = vec![u8::MAX; (dv + part.len()).div_ceil(8)];
-                for (i, base) in part.iter().enumerate() {
-                    let digit = b"ACGT".iter().position(|x| *x == base.to_ascii_uppercase());
-                    let digit = digit.unwrap_or(i % 4);
-                    for (bit, value) in [(dp + 2 * i, digit >> 1), (dp + 2 * i + 1, digit & 1)] {
-                        payload[bit / 8] &= !(usize::from(value == 0) << (7 - bit % 8)) as u8;
-                    }
-                    if *base == b'N' {
-                        validity[(dv + i) / 8] &= !(1 << ((dv + i) % 8));
-                    }
-                }
+                let (payload, validity) = planes(part, dp, dv);
                 let flags = Some((&validity[..], dv));
                 let view = PackedDnaView::from_parts((&payload, dp), flags, part.len());
                 scanners.check(view.unwrap().into(), part, &want);

@@ -1,15 +1,15 @@
 //! Pack reusable DNA records with [`dna`], scan contiguous words with
 //! [`kmer`] and gapped words with [`spaced`], or select some of the words with
-//! [`minimizer`].
+//! [`minimizer`] or [`syncmer`].
 //!
 //! Use [`kmer::DnaKmer`] for a single word and [`kmer::DnaKmers`] for a
 //! resumable rolling scan. For whole records, use a
 //! [`kmer::DnaKmerScanner`], a [`kmer::CodeScanner`] for bare codes in any
 //! [`format`](mod@format) or a [`spaced::SpacedScanner`] for one or more
 //! masks. All of them read ASCII and packed records alike. The optional
-//! `simd` feature uses vector instructions. It speeds up packing, minimizers
-//! and scans of ASCII records and of masks. Positions always refer to the
-//! original input.
+//! `simd` feature uses vector instructions. It speeds up packing, minimizers,
+//! syncmers and scans of ASCII records and of masks. Positions always refer to
+//! the original input.
 #![forbid(unsafe_code)]
 
 mod block;
@@ -20,6 +20,7 @@ pub mod kmer;
 pub mod minimizer;
 mod select;
 pub mod spaced;
+pub mod syncmer;
 mod window;
 
 /// The instructions this build packs and extracts with, such as `neon`,

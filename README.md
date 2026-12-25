@@ -3,7 +3,7 @@
 [![CI](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds and minimizers**. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
+Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers and syncmers**. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
 
 ## Rust API
 
@@ -63,7 +63,7 @@ fn main() -> Result<(), Error> {
 
 Enable `features = ["simd"]` on the dependency to use vector instructions through `wide`. They are selected at compile time (AArch64 NEON, x86 SSE2 and later, or WebAssembly SIMD128). `bitloom::backend()` names the choice. On x86-64, builds with BMI2, such as those for `target-cpu=x86-64-v3`, also use its PEXT instruction through `safe_arch`, for scans of masks with spans up to 32. This is the only choice made at run time: AMD CPUs before Zen 3 have a slow PEXT, and use vectors instead. Results do not depend on any of this.
 
-It speeds up packing, minimizers and scans of ASCII records and spaced masks, on AArch64 as well as on x86-64. Scans of packed records for contiguous k-mers gain little from it. Builds for x86-64 are limited to SSE2 by default. Pass `-C target-cpu=x86-64-v3` or `native` to allow AVX2, with which packing is a few times faster again.
+It speeds up packing, minimizers, syncmers and scans of ASCII records and spaced masks, on AArch64 as well as on x86-64. Scans of packed records for contiguous k-mers gain little from it. Builds for x86-64 are limited to SSE2 by default. Pass `-C target-cpu=x86-64-v3` or `native` to allow AVX2, with which packing is a few times faster again.
 
 For short-circuiting or resumable processing, prefer `DnaKmers`.
 
@@ -143,6 +143,39 @@ fn main() -> Result<(), Error> {
 - **Repeats:** Every window decides by itself, also between equal k-mers. In a tandem repeat that is longer than a window, with a unit of up to `w` bases, at least one k-mer per unit is selected. In a run of one base every window selects another k-mer.
 - **Canonical k-mers:** Starts can go back and the same start can come again, which is rare outside of repeats. An odd `k + w - 1` is slightly faster than an even one.
 - **Scanners:** They reuse buffers and take `&mut self`. Give each thread a clone. If you need only the starts, `positions` is faster than `scan`.
+
+### Syncmers
+
+A syncmer scan keeps a k-mer for the place of its smallest s-mer, one of the `k - s + 1` shorter words in it. **Closed** syncmers have it first or last, **open** ones in the middle. Only the bases of a k-mer decide, not its neighbours as for minimizers. So two similar records have more of them in common, if equally many are kept.
+
+```rust
+use bitloom::kmer::Strand;
+use bitloom::syncmer::{CanonicalSyncmerScanner, Error};
+
+fn main() -> Result<(), Error> {
+    let read = b"ACGTGCTCAGAGACTCAGAGGA";
+    let mut scanner = CanonicalSyncmerScanner::open(7, 3)?;
+    let mut hits = Vec::new();
+    scanner.scan(read, |pos, key, strand| hits.push((pos, key.to_string(), strand)));
+    assert_eq!(hits[0], (3, "CTGAGCA".into(), Strand::Reverse));
+
+    let mut starts = Vec::new();
+    CanonicalSyncmerScanner::closed(9, 5)?.positions(read, &mut starts);
+    assert_eq!(starts, [2, 3, 5, 9, 10, 11, 13]);
+    Ok(())
+}
+```
+
+| | Closed | Open |
+| --- | --- | --- |
+| Kept on random DNA | about 2 in `k - s + 1` | about 1 in `k - s + 1` |
+| Gaps | of any `k - s` k-mers in a row without a break at least one is kept | no limit |
+| Lengths | `s` is less than `k` | the same, and `k - s` is even |
+
+- **Strands:** `SyncmerScanner` reads one strand. `CanonicalSyncmerScanner` keeps a k-mer exactly if it keeps its reverse complement, without exceptions.
+- **Hits:** Starts always increase, and none comes twice. A k-mer with a break is not kept.
+- **Order:** The hash is that of the minimizers, and part of the interface as well. If several s-mers have the smallest hash, it is enough that one is in the right place. So a run of one base keeps every k-mer, and with `s` below 8 clearly more are kept than the table says.
+- **Scanners:** They work like those for minimizers.
 
 ## Reusable DNA records
 

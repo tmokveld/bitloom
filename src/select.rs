@@ -6,6 +6,8 @@ use crate::dna::{PackedDna, PackedDnaView, Record};
 use crate::kmer::DnaKmer;
 
 mod lanes;
+#[cfg(test)]
+pub(crate) mod oracle;
 #[cfg(not(feature = "simd"))]
 mod portable;
 #[cfg(feature = "simd")]

@@ -58,8 +58,8 @@ impl V {
 }
 
 macro_rules! operators {
-    ($($trait:ident $method:ident $f:expr;)+) => {$(
-        impl $trait for V {
+    ($type:ty: $($trait:ident $method:ident $f:expr;)+) => {$(
+        impl $trait for $type {
             type Output = Self;
             #[inline(always)]
             fn $method(self, other: Self) -> Self {
@@ -70,6 +70,7 @@ macro_rules! operators {
 }
 
 operators! {
+    V:
     Add add u32::wrapping_add;
     Sub sub u32::wrapping_sub;
     Mul mul u32::wrapping_mul;
@@ -141,6 +142,11 @@ impl P {
     pub(super) const ZERO: Self = Self([0; 8]);
 
     #[inline(always)]
+    pub(super) const fn splat(x: u16) -> Self {
+        Self([x; 8])
+    }
+
+    #[inline(always)]
     pub(super) const fn from_array(x: [u16; 8]) -> Self {
         Self(x)
     }
@@ -171,12 +177,12 @@ impl P {
     }
 }
 
-impl BitAnd for P {
-    type Output = Self;
-    #[inline(always)]
-    fn bitand(self, other: Self) -> Self {
-        self.zip(other, |a, b| a & b)
-    }
+operators! {
+    P:
+    Add add u16::wrapping_add;
+    Sub sub u16::wrapping_sub;
+    BitAnd bitand |a, b| a & b;
+    BitOr bitor |a, b| a | b;
 }
 
 impl Not for P {
@@ -197,7 +203,7 @@ impl BitAndAssign for P {
 impl BitOrAssign for P {
     #[inline(always)]
     fn bitor_assign(&mut self, other: Self) {
-        *self = self.zip(other, |a, b| a | b);
+        *self = *self | other;
     }
 }
 
