@@ -202,6 +202,8 @@ impl MinimizerScanner {
 /// # Ok::<(), bitloom::minimizer::Error>(())
 /// ```
 ///
+/// With many seeds, [`postings`](crate::postings) take less memory than such a map.
+///
 /// Buffers and threads are the same as for [`MinimizerScanner`].
 pub struct CanonicalMinimizerScanner(Scan);
 

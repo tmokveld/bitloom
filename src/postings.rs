@@ -1,0 +1,434 @@
+//! Look up where the seeds of a set of records occur.
+//!
+//! A [`PostingsBuilder`] collects keys with their places. It takes them from any scan
+//! and does not know how they were selected. [`finish`](PostingsBuilder::finish) turns
+//! them into [`Postings`], which are read-only and give the [`Hits`] of a key: the
+//! record, start and strand of every seed with that key.
+//!
+//! ```
+//! use bitloom::kmer::Strand::{Forward, Reverse};
+//! use bitloom::minimizer::CanonicalMinimizerScanner;
+//! use bitloom::postings::PostingsBuilder;
+//!
+//! let mut scanner = CanonicalMinimizerScanner::new(5, 7)?;
+//! let mut builder = PostingsBuilder::new(5)?;
+//! for (id, record) in ["ACGTGCTCAGAGACTCAGAGGA", "TTTCCTCTGAGTCTCTG"].into_iter().enumerate() {
+//!     scanner.scan(record, |start, key, strand| builder.add(id, start, key.bits(), strand));
+//! }
+//! let postings = builder.finish()?;
+//!
+//! // Collect the seeds of a read with the same scanner, then look all of them up.
+//! let (mut starts, mut keys) = (Vec::new(), Vec::new());
+//! scanner.scan("CTCAGAGACTCAGAGG", |start, key, _| {
+//!     starts.push(start);
+//!     keys.push(key.bits());
+//! });
+//! let mut pairs = Vec::new();
+//! postings.lookup_all(&keys, |i, hits| {
+//!     // Leave out keys that occur too often.
+//!     if hits.len() <= 100 {
+//!         pairs.extend(hits.map(|hit| (starts[i], hit.record, hit.start, hit.strand)));
+//!     }
+//! });
+//! let expected = [(4, 0, 9, Forward), (4, 1, 10, Reverse), (10, 0, 15, Forward), (10, 1, 4, Reverse)];
+//! assert_eq!(pairs, expected);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Keys
+//!
+//! A key is the code of `k` bases, such as [`DnaKmer::bits`](crate::kmer::DnaKmer::bits)
+//! or what a [`CodeScanner`](crate::kmer::CodeScanner) visits. For a spaced mask, `k` is
+//! its [`weight`](crate::spaced::Mask::weight). Each mask needs postings of its own, since
+//! codes of two masks can be equal.
+//!
+//! The keys that are looked up must come from the same method as those that were added:
+//! the same scanner, lengths or mask, strands and [`format`](mod@crate::format). The
+//! postings know only `k` and cannot check the rest.
+//!
+//! # Strands
+//!
+//! A canonical scan gives the strand of every seed, and the hit returns it. If the seed
+//! that is looked up has the same strand as the hit, the two sequences run in the same
+//! direction, and if it has the other one, in opposite directions. A
+//! [`Palindrome`](Strand::Palindrome) fits both. Pass [`Strand::Forward`] for scans of
+//! one strand.
+//!
+//! # Memory and speed
+//!
+//! Every key has a place in a line of 64 bytes, next to its seed if it has only one. So
+//! most lookups read one line. Each distinct key takes about 13 bytes, or 21 if `k` is large
+//! for the number of keys. A key with several seeds takes 8 bytes more for each of them,
+//! and 8 for their number. Until `finish` returns, each seed also takes 16 bytes in the
+//! builder.
+//!
+//! [`lookup_all`](Postings::lookup_all) is faster than single lookups in postings that do
+//! not fit the caches of the processor, because it waits for many lines at the same time.
+//!
+//! Keys are spread by a fixed function. Keys that are chosen to collide make lookups
+//! slow, but not wrong.
+
+use crate::kmer::{DnaKmer, Strand};
+use core::fmt;
+use core::hint::black_box;
+use core::iter::FusedIterator;
+use core::slice;
+use lines::{Line, Narrow, Plan, Value, Wide};
+use records::{Records, RecordsBuilder};
+use seeds::{Seed, Seeds, Sorted};
+
+mod lines;
+mod records;
+mod seeds;
+#[cfg(test)]
+mod tests;
+
+/// Keys that are looked up together.
+const BLOCK: usize = 64;
+
+/// A length that is not supported, or too much for one index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// The number of bases in a key is outside `1..=32`.
+    InvalidLength { k: usize },
+    /// The records span more than 2^32 positions together, or there are too many seeds
+    /// whose key occurs again. Up to 2^31 seeds always fit.
+    TooLarge,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLength { k } => write!(f, "key length {k} is outside 1..=32"),
+            Self::TooLarge => f.write_str("the records or seeds exceed 32 bits"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+const STRANDS: [Strand; 4] = [
+    Strand::Forward,
+    Strand::Reverse,
+    Strand::Palindrome,
+    Strand::Palindrome,
+];
+
+/// Collects seeds for [`Postings`].
+pub struct PostingsBuilder {
+    bits: u32,
+    seeds: Seeds,
+    records: RecordsBuilder,
+}
+
+impl fmt::Debug for PostingsBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostingsBuilder")
+            .field("k", &(self.bits / 2))
+            .finish_non_exhaustive()
+    }
+}
+
+impl PostingsBuilder {
+    /// Prepare for keys of `k` bases. For a spaced mask, `k` is its weight.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidLength`] if `k` is outside `1..=32`.
+    pub fn new(k: usize) -> Result<Self, Error> {
+        if !(1..=DnaKmer::MAX_K).contains(&k) {
+            return Err(Error::InvalidLength { k });
+        }
+        Ok(Self {
+            bits: 2 * k as u32,
+            seeds: Seeds::default(),
+            records: RecordsBuilder::default(),
+        })
+    }
+
+    /// Add a seed: `key` occurs at `start` in the record with the number `record`.
+    ///
+    /// Add one record after the other. Their numbers must increase, but some can be
+    /// missing. Starts can come in any order, and also more than once.
+    ///
+    /// # Panics
+    /// Panics if `key` has more than `k` bases or if `record` is less than in the call
+    /// before.
+    #[inline]
+    pub fn add(&mut self, record: usize, start: usize, key: u64, strand: Strand) {
+        assert!(key <= low(self.bits), "the key has more than k bases");
+        let place = self.records.place(record, start);
+        let seed = place << 2 | strand as u64;
+        self.seeds.push((scramble(key, self.bits), seed));
+    }
+
+    /// Sort the seeds, so that they can be looked up.
+    ///
+    /// # Errors
+    /// Returns [`Error::TooLarge`] if the records span more than 2^32 positions, each
+    /// counted up to its last seed, or if there are too many seeds.
+    pub fn finish(self) -> Result<Postings, Error> {
+        let bits = self.bits;
+        let records = self.records.finish().ok_or(Error::TooLarge)?;
+        let len = self.seeds.len();
+        let seeds = self.seeds.sort(bits);
+        let (mut keys, mut words) = (0, 0);
+        seeds.for_each_key(|seeds| {
+            keys += 1;
+            words += list_words(seeds);
+        });
+        // A line holds the start of a list in 32 bits.
+        if words > 1 << 32 {
+            return Err(Error::TooLarge);
+        }
+        let mut lists = Vec::with_capacity(words as usize);
+        let mut plan = Plan::new::<Narrow>(keys, &seeds, bits);
+        let lines = if plan.fits_narrow() {
+            Lines::Narrow(fill(&plan, &seeds, &mut lists))
+        } else {
+            plan = Plan::new::<Wide>(keys, &seeds, bits);
+            Lines::Wide(fill(&plan, &seeds, &mut lists))
+        };
+        Ok(Postings {
+            plan,
+            lines,
+            lists,
+            records,
+            len,
+        })
+    }
+}
+
+/// What the seeds of a key take in `lists`: nothing for one, else their number and each.
+fn list_words(seeds: &[Seed]) -> u64 {
+    if seeds.len() == 1 {
+        0
+    } else {
+        seeds.len() as u64 + 1
+    }
+}
+
+fn fill<L: Line>(plan: &Plan, seeds: &Sorted, lists: &mut Vec<u64>) -> Vec<L> {
+    let mut writer = plan.writer();
+    seeds.for_each_key(|seeds| {
+        let value = if let [(_, seed)] = seeds {
+            Value::single(*seed)
+        } else {
+            let value = Value::list(lists.len());
+            lists.push(seeds.len() as u64);
+            lists.extend(seeds.iter().map(|seed| seed.1));
+            value
+        };
+        writer.put(seeds[0].0, value);
+    });
+    writer.finish()
+}
+
+#[derive(Clone)]
+enum Lines {
+    Narrow(Vec<Narrow>),
+    Wide(Vec<Wide>),
+}
+
+/// Where the seeds of a set of records occur, from a [`PostingsBuilder`].
+///
+/// See the [module](self) for what a key is. Threads can share postings.
+#[derive(Clone)]
+pub struct Postings {
+    plan: Plan,
+    lines: Lines,
+    /// For every key with several seeds their number, then the seeds.
+    lists: Vec<u64>,
+    records: Records,
+    len: usize,
+}
+
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<Postings>();
+};
+
+impl fmt::Debug for Postings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Postings")
+            .field("k", &self.k())
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Postings {
+    /// Number of bases in each key.
+    pub fn k(&self) -> usize {
+        self.plan.bits as usize / 2
+    }
+
+    /// Number of seeds.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are no seeds.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The hits of one key, in the order in which they were added. A key that was not
+    /// added has none, and neither has one with more than `k` bases.
+    ///
+    /// Use [`lookup_all`](Self::lookup_all) for many keys.
+    // Without `always` it stays a call, which makes single lookups 1.6 times as slow.
+    #[inline(always)]
+    pub fn lookup(&self, key: u64) -> Hits<'_> {
+        let value = if key > low(self.plan.bits) {
+            None
+        } else {
+            let code = scramble(key, self.plan.bits);
+            let home = self.plan.home(code);
+            match &self.lines {
+                Lines::Narrow(lines) => self.plan.find(lines, code, home),
+                Lines::Wide(lines) => self.plan.find(lines, code, home),
+            }
+        };
+        self.hits(value)
+    }
+
+    /// Call `visit(i, hits)` for each of `keys` in turn, where `hits` are those of
+    /// [`lookup`](Self::lookup) for `keys[i]`. There is a call for keys without hits too.
+    ///
+    /// Collect at least the keys of a whole read. A few keys are not looked up faster than
+    /// one by one.
+    #[inline]
+    pub fn lookup_all<'a>(&'a self, keys: &[u64], visit: impl FnMut(usize, Hits<'a>)) {
+        match &self.lines {
+            Lines::Narrow(lines) => self.blocks(lines, keys, visit),
+            Lines::Wide(lines) => self.blocks(lines, keys, visit),
+        }
+    }
+
+    /// Each step reads one thing for all keys of a block. The processor then waits for all
+    /// of them together, which it cannot do if each read is followed by its evaluation.
+    #[inline(always)]
+    fn blocks<'a, L: Line>(
+        &'a self,
+        lines: &[L],
+        keys: &[u64],
+        mut visit: impl FnMut(usize, Hits<'a>),
+    ) {
+        let (mut codes, mut homes) = ([0; BLOCK], [0; BLOCK]);
+        let (mut read, mut values) = ([0; BLOCK], [None; BLOCK]);
+        for (block, keys) in keys.chunks(BLOCK).enumerate() {
+            for (i, &key) in keys.iter().enumerate() {
+                codes[i] = scramble(key, self.plan.bits);
+                homes[i] = self.plan.home(codes[i]);
+            }
+            for (read, &home) in read.iter_mut().zip(&homes[..keys.len()]) {
+                *read = lines[home].touch();
+            }
+            // Without a use, the compiler could drop these reads.
+            black_box(&read);
+            for (i, &key) in keys.iter().enumerate() {
+                // A longer key would lose its first bases and could match another one.
+                values[i] = if key > low(self.plan.bits) {
+                    None
+                } else {
+                    self.plan.find(lines, codes[i], homes[i])
+                };
+            }
+            for (read, value) in read.iter_mut().zip(&values[..keys.len()]) {
+                *read = value
+                    .and_then(Value::start)
+                    .map_or(0, |start| self.lists[start]);
+            }
+            black_box(&read);
+            for (i, &value) in values[..keys.len()].iter().enumerate() {
+                visit(BLOCK * block + i, self.hits(value));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn hits(&self, value: Option<Value>) -> Hits<'_> {
+        let (single, list) = match value.map(|value| (value, value.start())) {
+            None => (None, &[][..]),
+            Some((value, None)) => (Some(value.seed()), &[][..]),
+            Some((_, Some(start))) => {
+                let count = self.lists[start] as usize;
+                (None, &self.lists[start + 1..][..count])
+            }
+        };
+        Hits {
+            records: &self.records,
+            single,
+            list: list.iter(),
+        }
+    }
+}
+
+/// Place of a seed in the records.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Hit {
+    /// Number of the record, as it was added.
+    pub record: usize,
+    /// Start of the seed in the record.
+    pub start: usize,
+    /// Strand of the seed, as it was added.
+    pub strand: Strand,
+}
+
+/// The hits of one key, from [`Postings`].
+///
+/// [`len`](ExactSizeIterator::len) does not go through the hits. So it can decide whether
+/// a key occurs too often to be of use.
+#[derive(Clone)]
+pub struct Hits<'a> {
+    records: &'a Records,
+    /// The seed of a key that has only one.
+    single: Option<u64>,
+    list: slice::Iter<'a, u64>,
+}
+
+impl fmt::Debug for Hits<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl Iterator for Hits<'_> {
+    type Item = Hit;
+
+    #[inline]
+    fn next(&mut self) -> Option<Hit> {
+        let seed = self.single.take().or_else(|| self.list.next().copied())?;
+        let (record, start) = self.records.locate((seed >> 2) as u32);
+        Some(Hit {
+            record,
+            start,
+            strand: STRANDS[seed as usize & 3],
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = usize::from(self.single.is_some()) + self.list.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for Hits<'_> {}
+impl FusedIterator for Hits<'_> {}
+
+/// Ones in the low `bits`, of which there is at least one.
+#[inline(always)]
+const fn low(bits: u32) -> u64 {
+    u64::MAX >> (64 - bits)
+}
+
+/// Spread a key of `bits` bits over all numbers of as many bits, so that no two keys meet.
+/// Each step can be undone: a product with an odd number modulo a power of two, and an
+/// exclusive or with the upper half.
+#[inline(always)]
+const fn scramble(key: u64, bits: u32) -> u64 {
+    let x = key.wrapping_mul(0xbf58_476d_1ce4_e5b9) & low(bits);
+    let x = x ^ (x >> bits.div_ceil(2));
+    x.wrapping_mul(0x94d0_49bb_1331_11eb) & low(bits)
+}

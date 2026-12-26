@@ -3,7 +3,7 @@
 [![CI](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers and syncmers**. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
+Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers and syncmers**, and for looking up where such seeds occur. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
 
 ## Rust API
 
@@ -177,6 +177,48 @@ fn main() -> Result<(), Error> {
 - **Order:** The hash is that of the minimizers, and part of the interface as well. If several s-mers have the smallest hash, it is enough that one is in the right place. So a run of one base keeps every k-mer, and with `s` below 8 clearly more are kept than the table says.
 - **Scanners:** They work like those for minimizers.
 
+## Postings
+
+Postings tell where a key occurs in a set of records. A `PostingsBuilder` takes the seeds of any scan above. `finish` sorts them, and the result is read-only.
+
+```rust
+use bitloom::kmer::Strand;
+use bitloom::minimizer::CanonicalMinimizerScanner;
+use bitloom::postings::{Hit, PostingsBuilder};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut scanner = CanonicalMinimizerScanner::new(5, 7)?;
+    let mut builder = PostingsBuilder::new(5)?;
+    let records = ["ACGTGCTCAGAGACTCAGAGGA", "TTTCCTCTGAGTCTCTG"];
+    for (id, record) in records.into_iter().enumerate() {
+        scanner.scan(record, |start, key, strand| builder.add(id, start, key.bits(), strand));
+    }
+    let postings = builder.finish()?;
+
+    let mut keys = Vec::new();
+    scanner.scan("CTCAGAGACTCAGAGG", |_, key, _| keys.push(key.bits()));
+    let mut hits = Vec::new();
+    postings.lookup_all(&keys, |i, found| {
+        // Leave out keys that occur too often.
+        if found.len() <= 100 {
+            hits.extend(found.map(|hit| (i, hit)));
+        }
+    });
+    let hit = |record, start, strand| Hit { record, start, strand };
+    assert_eq!(hits[0], (0, hit(0, 9, Strand::Forward)));
+    assert_eq!(hits[1], (0, hit(1, 10, Strand::Reverse)));
+    assert_eq!(hits.len(), 4);
+    Ok(())
+}
+```
+
+- **Keys:** A key is the code of `k` bases, or of the bases under a mask. The keys that you look up must come from the same method as those you added. Postings know only `k` and cannot check the rest. Each mask needs postings of its own.
+- **Records:** You number them, in increasing order. A hit gives the number, the start in that record and the strand. All seeds are kept, and `len()` tells how many a key has before you go through them.
+- **Lookups:** Collect the keys of a read and use `lookup_all`. In postings that do not fit the caches it is faster than one `lookup` after the other.
+- **Memory:** About 13 bytes for each distinct key, or 21 if `k` is large for the number of keys, and 8 more for each seed of a key that occurs again. Each seed also takes 16 bytes until `finish` returns.
+- **Limits:** The records can span 2^32 positions together. `finish` returns an error if they span more.
+- **Threads:** They can share postings. For a small set of seeds, a `HashMap` with `hash::Mix` does as well.
+
 ## Reusable DNA records
 
 `PackedDna` owns a normalized record, independent of k. `view()` borrows it; `slice(start..end)` returns a new `PackedDnaView` in constant time, even across byte boundaries. A view is `Copy` and borrows only the backing storage. Its positions and nested ranges start at **zero in that view**. Add the slice start to recover a parent coordinate. Reversed and out-of-bounds ranges return `None`; an empty range at the end is valid.
@@ -243,6 +285,6 @@ cargo bench --locked --manifest-path tools/kmer-bench/Cargo.toml --features simd
 
 ## Scope
 
-Packed DNA is usable without seeding or indexing. Other seed families, indexes, exact and approximate search, and candidate discovery are not implemented. Index construction and querying should remain independent of seed selection.
+Packed DNA is usable without seeding or indexing, and postings do not depend on how seeds are selected. Other seed families, other indexes, postings in a file, exact and approximate search, and candidate discovery are not implemented.
 
 [MIT license](LICENSE)
