@@ -35,8 +35,8 @@ const PAGE: usize = 4096;
 /// rightmost position first, and room to move them by a page.
 const WINDOW: usize = 2 * MAX_W + PAGE / size_of::<V>();
 
-/// What a step of the lanes costs, in halves of what a base costs the loop without them.
-/// Vectors that fit the lanes make both cost about the same, so that the lanes always win.
+/// What a step of the lanes costs, in eighths of what a base costs the loop without them.
+/// Zero if the lanes always win, as with vectors that fit them.
 ///
 /// Measured on EPYC 7763, 9V45 and 9V74, Xeon 6975P-C and 8573C, Neoverse-N2, Apple M5 and
 /// in Node. With a price that is off by two bases some short records take twice as long.
@@ -44,27 +44,27 @@ const fn price(strands: usize, long: bool, rule: u8) -> usize {
     let simd = cfg!(feature = "simd");
     if cfg!(target_feature = "avx2") {
         // Without `simd`, two halves of a k-mer cost more than the one word of the other loop.
-        if !simd && long && is_whole(rule) {
-            5
-        } else {
-            2
+        match (WIDE && long && is_whole(rule), strands) {
+            (false, _) => 0,
+            (true, 2) => 12,
+            (true, _) => 11,
         }
     } else if simd && cfg!(target_feature = "simd128") {
-        2
+        0
     } else if simd && cfg!(target_arch = "aarch64") {
-        4
+        16
     } else if simd || cfg!(target_arch = "aarch64") {
-        6
+        24
     } else if cfg!(target_family = "wasm") {
-        10
+        40
     } else {
         // SSE2. K-mers above 16 bases take two halves in the lanes, but one word without
         // them. Syncmers need less than minimizers without lanes.
         match (strands, long, rule) {
-            (2, true, OPEN) => 14,
-            (_, true, OPEN) => 12,
-            (_, _, CLOSED | OPEN) | (2, true, _) => 10,
-            _ => 8,
+            (2, true, OPEN) => 56,
+            (_, true, OPEN) => 48,
+            (_, _, CLOSED | OPEN) | (2, true, _) => 40,
+            _ => 32,
         }
     }
 }
@@ -611,9 +611,15 @@ impl Selector {
     ) {
         let unbroken = bases.is_unbroken();
         let windows = bases.len() + 2 - k - w;
-        let steps = windows.div_ceil(8) + k + w - 2;
+        // The lanes do 16 rows at a time, which matters for short records. Only the prices for
+        // `WIDE` were measured with that.
+        let mut rows = windows.div_ceil(8);
+        if WIDE {
+            rows = rows.next_multiple_of(16);
+        }
+        let steps = rows + k + w - 2;
         let price = self.price.unwrap_or(const { price(STRANDS, LONG, RULE) });
-        if windows <= PER && price * steps > 2 * bases.len() {
+        if windows <= PER && price * steps > 8 * bases.len() {
             let (ring, kept) = (&mut *self.ring, &mut self.kept[0]);
             let to = match (is_whole(RULE), unbroken) {
                 (false, true) => single::kmers::<STRANDS, false, RULE>(bases, k, w, ring, kept),
