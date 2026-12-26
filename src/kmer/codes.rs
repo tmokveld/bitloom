@@ -376,6 +376,15 @@ fn short_blocks<F: Format, const COPIES: usize, const STRANDS: usize>(
         0,
         #[inline(always)]
         |pos, live, tile| {
+            if WRITTEN_OUT && COPIES == 1 {
+                short_block::<F, COPIES, STRANDS, 0>(pos, live, &tile, &mut visit);
+                short_block::<F, COPIES, STRANDS, 1>(pos, live, &tile, &mut visit);
+                short_block::<F, COPIES, STRANDS, 2>(pos, live, &tile, &mut visit);
+                short_block::<F, COPIES, STRANDS, 3>(pos, live, &tile, &mut visit);
+                return;
+            }
+            // Not shared with `short_block`. As a function its body made LLVM
+            // unroll this loop for more callbacks, which is slower for k = 31.
             for g in 0..STARTS / LANES {
                 let (start, live) = (pos + LANES * g, (live >> (LANES * g)) as u8);
                 if live == 0 {
@@ -393,6 +402,39 @@ fn short_blocks<F: Format, const COPIES: usize, const STRANDS: usize>(
             }
         },
     );
+}
+
+/// Whether blocks of short records with k up to 29 write out the groups of a
+/// tile instead of leaving it to LLVM to unroll the loop over them, which it
+/// does for some callbacks only. The windows then stay in registers. That takes
+/// less time or the same on ARM and on x86-64 without further features, but
+/// with AVX2 or AVX-512 some callbacks take longer. Not timed elsewhere.
+const WRITTEN_OUT: bool = cfg!(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", not(target_feature = "ssse3"))
+));
+
+/// Visit group `G` of eight starts in a tile, if it has a hit.
+#[inline(always)]
+fn short_block<F: Format, const COPIES: usize, const STRANDS: usize, const G: usize>(
+    pos: usize,
+    live: u32,
+    tile: &Aligned<COPIES, STRANDS>,
+    visit: &mut impl FnMut([Block; STRANDS]),
+) {
+    let (start, live) = (pos + LANES * G, (live >> (LANES * G)) as u8);
+    if live == 0 {
+        return;
+    }
+    let codes = [0; LANES];
+    let mut blocks = [Block { start, live, codes }; STRANDS];
+    let rows = [tile.row::<F>(2 * G), tile.row::<F>(2 * G + 1)];
+    for (j, codes) in rows.as_flattened().iter().enumerate() {
+        for (block, code) in blocks.iter_mut().zip(codes) {
+            block.codes[j] = *code;
+        }
+    }
+    visit(blocks);
 }
 
 /// Visit every eight starts with a hit as a block for each strand.
