@@ -11,6 +11,9 @@ use crate::kmer::{DnaKmer, Strand};
 use crate::spaced::{SpacedScanner, StrandPolicy};
 use std::collections::BTreeMap;
 
+mod file;
+mod fixed;
+
 const STRANDS: [Strand; 3] = [Strand::Forward, Strand::Reverse, Strand::Palindrome];
 
 struct Rng(u64);
@@ -38,7 +41,8 @@ fn unscramble(code: u64, bits: u32) -> u64 {
 type Seeds = Vec<(usize, usize, u64, Strand)>;
 
 /// Build postings and look up every key, the same with a base more, and `others`, most of
-/// which are absent: in blocks of both sizes and alone.
+/// which are absent: in blocks of both sizes and alone. Then save them, load them and do the
+/// same again.
 fn check(k: usize, seeds: &Seeds, others: &[u64]) -> Postings {
     let mut expected: BTreeMap<u64, Vec<Hit>> = BTreeMap::new();
     let mut builder = PostingsBuilder::new(k).unwrap();
@@ -58,23 +62,28 @@ fn check(k: usize, seeds: &Seeds, others: &[u64]) -> Postings {
     if k < DnaKmer::MAX_K {
         keys.extend(expected.keys().map(|key| key | 1 << (2 * k)));
     }
-    for size in [FEW, keys.len().max(1)] {
-        for keys in keys.chunks(size) {
-            let mut calls = 0;
-            postings.lookup_all(keys, |i, hits| {
-                assert_eq!(i, calls);
-                calls += 1;
-                let wanted = expected.get(&keys[i]).map_or(&[][..], |hits| hits);
-                assert_eq!(hits.len(), wanted.len(), "k {k}, key {}", keys[i]);
-                assert!(hits.eq(wanted.iter().copied()), "k {k}, key {}", keys[i]);
-            });
-            assert_eq!(calls, keys.len());
+    let loaded = file::reload(&postings);
+    assert_eq!((loaded.k(), loaded.len()), (k, seeds.len()));
+    for (postings, from) in [(&postings, "built"), (&loaded, "loaded")] {
+        for size in [FEW, keys.len().max(1)] {
+            for keys in keys.chunks(size) {
+                let mut calls = 0;
+                postings.lookup_all(keys, |i, hits| {
+                    assert_eq!(i, calls);
+                    calls += 1;
+                    let wanted = expected.get(&keys[i]).map_or(&[][..], |hits| hits);
+                    assert_eq!(hits.len(), wanted.len(), "{from}, k {k}, key {}", keys[i]);
+                    let same = hits.eq(wanted.iter().copied());
+                    assert!(same, "{from}, k {k}, key {}", keys[i]);
+                });
+                assert_eq!(calls, keys.len());
+            }
         }
-    }
-    for key in keys {
-        let wanted = expected.get(&key).map_or(&[][..], |hits| hits);
-        let alone = postings.lookup(key);
-        assert!(alone.eq(wanted.iter().copied()), "k {k}, key {key}");
+        for &key in &keys {
+            let wanted = expected.get(&key).map_or(&[][..], |hits| hits);
+            let alone = postings.lookup(key);
+            assert!(alone.eq(wanted.iter().copied()), "{from}, k {k}, key {key}");
+        }
     }
     postings
 }

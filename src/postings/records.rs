@@ -60,6 +60,7 @@ impl RecordsBuilder {
         Some(Records {
             begins: self.begins,
             ids: self.ids,
+            end: self.end,
             first,
             shift,
         })
@@ -69,14 +70,39 @@ impl RecordsBuilder {
 /// Finds the record of a place.
 #[derive(Clone)]
 pub(super) struct Records {
-    begins: Vec<u32>,
-    ids: Vec<usize>,
+    pub(super) begins: Vec<u32>,
+    pub(super) ids: Vec<usize>,
+    /// Where the last record ends. All places are before it.
+    pub(super) end: u64,
     /// The record that a stretch of `1 << shift` places begins in.
     first: Vec<u32>,
     shift: u32,
 }
 
 impl Records {
+    /// Records from a file, with a begin and a number for each. `None` if [`RecordsBuilder`]
+    /// could not have made them.
+    pub(super) fn new(begins: Vec<u32>, ids: Vec<usize>, end: u64) -> Option<Self> {
+        let begin = u64::from(begins.last().copied().unwrap_or(0));
+        // Every record has a seed, so it is not empty.
+        debug_assert_eq!(begins.len(), ids.len());
+        let sound = begins.first().is_none_or(|&first| first == 0)
+            && begins.is_sorted_by(|a, b| a < b)
+            && ids.is_sorted_by(|a, b| a < b)
+            && if ids.is_empty() {
+                end == 0
+            } else {
+                begin < end
+            };
+        let builder = RecordsBuilder {
+            begins,
+            ids,
+            begin,
+            end,
+        };
+        if sound { builder.finish() } else { None }
+    }
+
     /// Number of the record and start in it.
     #[inline]
     pub(super) fn locate(&self, place: u32) -> (usize, usize) {

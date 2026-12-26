@@ -67,16 +67,55 @@
 //!
 //! Keys are spread by a fixed function. Keys that are chosen to collide make lookups
 //! slow, but not wrong.
+//!
+//! # Files
+//!
+//! [`write_to`](Postings::write_to) saves postings and [`read_from`](Postings::read_from)
+//! loads them, on any machine. The file also holds bytes of your own. Use them for what the
+//! postings do not know, above all the method that the keys come from.
+//!
+//! ```
+//! use bitloom::minimizer::CanonicalMinimizerScanner;
+//! use bitloom::postings::{Postings, PostingsBuilder};
+//! use std::fs::{self, File};
+//!
+//! let mut scanner = CanonicalMinimizerScanner::new(5, 7)?;
+//! let mut builder = PostingsBuilder::new(5)?;
+//! scanner.scan("ACGTGCTCAGAGACTCAGAGGA", |start, key, strand| builder.add(0, start, key.bits(), strand));
+//! let postings = builder.finish()?;
+//!
+//! // Write to a new file first, so that a failure leaves an older index as it is.
+//! let path = std::env::temp_dir().join(format!("bitloom-{}.bli", std::process::id()));
+//! let new = path.with_extension("new");
+//! let mut file = File::create(&new)?;
+//! postings.write_to(&mut file, b"canonical minimizers, k=5, w=7")?;
+//! file.sync_all()?;
+//! fs::rename(&new, &path)?;
+//!
+//! let (loaded, metadata) = Postings::read_from(File::open(&path)?)?;
+//! assert_eq!(metadata, b"canonical minimizers, k=5, w=7");
+//! scanner.scan("CTCAGAGACTCAGAGG", |_, key, _| {
+//!     assert!(loaded.lookup(key.bits()).eq(postings.lookup(key.bits())));
+//! });
+//! # fs::remove_file(&path)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Temporary files and renaming are left to you, as the example shows. A file can be read
+//! only by versions of this crate with the same version of the format. Others give an error,
+//! and the index has to be built again.
 
 use crate::kmer::{DnaKmer, Strand};
 use core::fmt;
 use core::hint::black_box;
 use core::iter::FusedIterator;
 use core::slice;
-use lines::{Line, Narrow, Plan, Value, Wide};
+pub use file::ReadError;
+use lines::{Extent, Line, Narrow, Plan, Value, Wide};
 use records::{Records, RecordsBuilder};
 use seeds::{Seed, Seeds, Sorted};
 
+mod file;
 mod lines;
 mod records;
 mod seeds;
@@ -109,6 +148,8 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+// `add` stores a strand as its number, and files contain it. A new order of the variants
+// needs a new version of the format, as a change to `scramble` does.
 const STRANDS: [Strand; 4] = [
     Strand::Forward,
     Strand::Reverse,
@@ -183,12 +224,12 @@ impl PostingsBuilder {
             return Err(Error::TooLarge);
         }
         let mut lists = Vec::with_capacity(words as usize);
-        let mut plan = Plan::new::<Narrow>(keys, &seeds, bits);
-        let lines = if plan.fits_narrow() {
-            Lines::Narrow(fill(&plan, &seeds, &mut lists))
+        let (mut plan, mut extent) = Plan::for_keys::<Narrow>(keys, &seeds, bits);
+        let lines = if plan.fits_narrow(extent.away) {
+            Lines::Narrow(fill(&plan, &extent, &seeds, &mut lists))
         } else {
-            plan = Plan::new::<Wide>(keys, &seeds, bits);
-            Lines::Wide(fill(&plan, &seeds, &mut lists))
+            (plan, extent) = Plan::for_keys::<Wide>(keys, &seeds, bits);
+            Lines::Wide(fill(&plan, &extent, &seeds, &mut lists))
         };
         Ok(Postings {
             plan,
@@ -209,8 +250,9 @@ fn list_words(seeds: &[Seed]) -> u64 {
     }
 }
 
-fn fill<L: Line>(plan: &Plan, seeds: &Sorted, lists: &mut Vec<u64>) -> Vec<L> {
-    let mut writer = plan.writer();
+/// Fill the lines and lists. Files are refused if their lists are not in this order.
+fn fill<L: Line>(plan: &Plan, extent: &Extent, seeds: &Sorted, lists: &mut Vec<u64>) -> Vec<L> {
+    let mut writer = plan.writer(extent);
     seeds.for_each_key(|seeds| {
         let value = if let [(_, seed)] = seeds {
             Value::single(*seed)
@@ -231,7 +273,7 @@ enum Lines {
     Wide(Vec<Wide>),
 }
 
-/// Where the seeds of a set of records occur, from a [`PostingsBuilder`].
+/// Where the seeds of a set of records occur, from a [`PostingsBuilder`] or a file.
 ///
 /// See the [module](self) for what a key is. Threads can share postings.
 #[derive(Clone)]
@@ -506,6 +548,8 @@ const fn low(bits: u32) -> u64 {
 /// Spread a key of `bits` bits over all numbers of as many bits, so that no two keys meet.
 /// Each step can be undone: a product with an odd number modulo a power of two, and an
 /// exclusive or with the upper half.
+///
+/// Files contain scrambled keys. A change needs a new [`VERSION`](file::VERSION).
 #[inline(always)]
 const fn scramble(key: u64, bits: u32) -> u64 {
     let x = key.wrapping_mul(0xbf58_476d_1ce4_e5b9) & low(bits);

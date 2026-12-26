@@ -217,6 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Lookups:** Collect the keys of a read and use `lookup_all`. In postings that do not fit the caches it is faster than one `lookup` after the other.
 - **Memory:** About 13 bytes for each distinct key, or 21 if `k` is large for the number of keys, and 8 more for each seed of a key that occurs again. Each seed also takes 16 bytes until `finish` returns.
 - **Limits:** The records can span 2^32 positions together. `finish` returns an error if they span more.
+- **Files:** `write_to` saves postings and `read_from` loads them, on any machine. Changed and missing bytes give an error, and so does another version of the format. Save the scanner, its lengths and the names of the records with them, as bytes of your own. To replace a file safely, write to a new one and rename it.
 - **Threads:** They can share postings. For a small set of seeds, a `HashMap` with `hash::Mix` does as well.
 
 ## Reusable DNA records
@@ -285,6 +286,6 @@ cargo bench --locked --manifest-path tools/kmer-bench/Cargo.toml --features simd
 
 ## Scope
 
-Packed DNA is usable without seeding or indexing, and postings do not depend on how seeds are selected. Other seed families, other indexes, postings in a file, exact and approximate search, and candidate discovery are not implemented.
+Packed DNA is usable without seeding or indexing, and postings do not depend on how seeds are selected. Other seed families, other indexes, exact and approximate search, and candidate discovery are not implemented.
 
 [MIT license](LICENSE)

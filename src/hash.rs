@@ -18,6 +18,7 @@
 use core::hash::{BuildHasher, Hasher};
 
 /// The SplitMix64 finalizer, a bijection on 64-bit words.
+// The checksums of `postings` in files use it, so it must stay as it is.
 #[inline]
 pub const fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
