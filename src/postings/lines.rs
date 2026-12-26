@@ -73,8 +73,8 @@ impl Line for Narrow {
     #[inline(always)]
     fn find(&self, part: u64) -> Option<Value> {
         let mut found = 0;
-        for i in 0..8 {
-            found |= u32::from(self.0[i] >> 35 == part) << i;
+        for (i, slot) in self.0.iter().enumerate() {
+            found |= u32::from(slot >> 35 == part) << i;
         }
         (found != 0).then(|| Value(self.0[found.trailing_zeros() as usize & 7] & low(34)))
     }
@@ -129,8 +129,8 @@ impl Line for Wide {
     #[inline(always)]
     fn find(&self, part: u64) -> Option<Value> {
         let mut found = 0;
-        for i in 0..5 {
-            found |= u32::from(self.codes[i] == part) << i;
+        for (i, &code) in self.codes.iter().enumerate() {
+            found |= u32::from(code == part) << i;
         }
         found &= self.state >> USED;
         (found != 0).then(|| {
