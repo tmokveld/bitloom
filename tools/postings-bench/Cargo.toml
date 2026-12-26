@@ -1,0 +1,17 @@
+[package]
+name = "postings-bench"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.91.1"
+publish = false
+
+[workspace]
+
+[dependencies]
+bitloom = { path = "../.." }
+# Written by build.sh: the library before the change, under another name.
+before = { path = "target/before", package = "bitloom-before" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

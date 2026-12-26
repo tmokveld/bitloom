@@ -1,60 +1,67 @@
 name: Benchmark
 
-# Compare a revision with the one before it on the same machine. The report
-# is in the job summary. It never fails a build: shared runners are noisy.
+# On this branch only: time lookups in postings on x86.
+# Started by hand. The report is in the job summary and in the log. A job fails if two ways
+# to look up the same keys give other hits, never because of a speed.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
-    inputs:
-      base:
-        description: Revision to compare with
-        default: HEAD^
 
 permissions:
   contents: read
 
 concurrency:
-  # Runs of one branch against different revisions do not wait for each other.
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.base }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
 
 jobs:
-  revisions:
+  postings:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - { name: x86-64, runner: ubuntu-24.04, flags: '' }
-          - { name: x86-64-v3, runner: ubuntu-24.04, flags: -C target-cpu=x86-64-v3 }
-          - { name: arm64-linux, runner: ubuntu-24.04-arm, flags: '' }
-    name: revisions (${{ matrix.target.name }})
-    runs-on: ${{ matrix.target.runner }}
+        # Jobs may get different CPUs. Eight, so that some are likely from Intel.
+        name: [x86-64-1, x86-64-2, x86-64-3, x86-64-4, x86-64-5, x86-64-6, x86-64-7, x86-64-8]
+    name: postings (${{ matrix.name }})
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      RUSTFLAGS: ${{ matrix.target.flags }}
-      BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
+      RUSTUP_TOOLCHAIN: 1.100.1
+    defaults:
+      run:
+        shell: bash
+        working-directory: tools/postings-bench
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          # The build needs the library before the change as well.
           fetch-depth: 0
           persist-credentials: false
-      - name: Compare with the previous revision
-        shell: bash
+      - name: Build
         run: |
-          # The first push of a branch has no revision before it. Any other
-          # base that does not exist is a mistake.
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=HEAD^
-          fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
           mkdir -p results
-          { rustc -Vv; echo "RUSTFLAGS=$RUSTFLAGS"; lscpu; } > results/machine.txt
-          # Machines differ between jobs, so one job measures both features.
-          python3 tools/kmer-bench/compare.py "$BASE" --features default simd --save results \
-            | tee -a "$GITHUB_STEP_SUMMARY"
+          { rustc -Vv; lscpu; free -m; cat /sys/kernel/mm/transparent_hugepage/enabled; } | tee results/machine.txt
+          ./build.sh "$RUNNER_TEMP/bin"
+      - name: Time
+        run: |
+          # Another build after each run, so that all see the same noise. `huge` is the default
+          # build with a setting of glibc that asks for huge pages.
+          for lap in 1 2 3; do
+            for seeds in 'minimizers 128' 'all 32'; do
+              for build in default v3 huge; do
+                program=$build tunables=
+                if [ "$build" = huge ]; then program=default tunables=glibc.malloc.hugetlb=1; fi
+                GLIBC_TUNABLES=$tunables taskset -c 2 "$RUNNER_TEMP/bin/$program" $seeds \
+                  > "results/$build-${seeds% *}-$lap.tsv"
+              done
+            done
+          done
+          {
+            echo "**$(sed -n 's/^Model name: *//p' results/machine.txt | head -1)**"
+            echo
+            python3 report.py results/*.tsv
+          } | tee results/report.md | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -h -E '^#.*(build|Rss|Huge)' results/*-1.tsv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: benchmark-${{ matrix.target.name }}
-          path: results/
+          name: postings-${{ matrix.name }}
+          path: tools/postings-bench/results/
