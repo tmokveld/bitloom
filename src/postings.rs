@@ -388,16 +388,24 @@ impl<const N: usize> Block<N> {
                     Value::NONE
                 };
             }
+            // Few keys have only a few lists, so noting them first does not pay.
+            for (read, value) in self.read.iter_mut().zip(&self.values[..keys.len()]) {
+                *read = if value.is_list() {
+                    postings.lists[value.start()]
+                } else {
+                    0
+                };
+            }
         } else {
             self.find_in_rounds(plan, lines, keys);
-        }
-        let mut count = 0;
-        for &value in &self.values[..keys.len()] {
-            self.left[count] = value.start() as u32;
-            count += usize::from(value.is_list());
-        }
-        for (read, &start) in self.read.iter_mut().zip(&self.left[..count]) {
-            *read = postings.lists[start as usize];
+            let mut count = 0;
+            for &value in &self.values[..keys.len()] {
+                self.left[count] = value.start() as u32;
+                count += usize::from(value.is_list());
+            }
+            for (read, &start) in self.read.iter_mut().zip(&self.left[..count]) {
+                *read = postings.lists[start as usize];
+            }
         }
         black_box(&self.read);
     }
