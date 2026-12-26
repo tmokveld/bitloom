@@ -5,7 +5,7 @@
 
 use super::lines::{Line, Narrow, Wide, home};
 use super::seeds::{CHUNK, PART};
-use super::{BLOCK, Error, Hit, Lines, Postings, PostingsBuilder, low, scramble};
+use super::{Error, FEW, Hit, Lines, MANY, Postings, PostingsBuilder, low, scramble};
 use crate::hash::mix64;
 use crate::kmer::{DnaKmer, Strand};
 use crate::spaced::{SpacedScanner, StrandPolicy};
@@ -37,8 +37,8 @@ fn unscramble(code: u64, bits: u32) -> u64 {
 
 type Seeds = Vec<(usize, usize, u64, Strand)>;
 
-/// Build postings and look up every key and `others`, most of which are absent, in blocks
-/// and alone.
+/// Build postings and look up every key, the same with a base more, and `others`, most of
+/// which are absent: in blocks of both sizes and alone.
 fn check(k: usize, seeds: &Seeds, others: &[u64]) -> Postings {
     let mut expected: BTreeMap<u64, Vec<Hit>> = BTreeMap::new();
     let mut builder = PostingsBuilder::new(k).unwrap();
@@ -54,18 +54,28 @@ fn check(k: usize, seeds: &Seeds, others: &[u64]) -> Postings {
     let postings = builder.finish().unwrap();
     assert_eq!((postings.k(), postings.len()), (k, seeds.len()));
     assert_eq!(postings.is_empty(), seeds.is_empty());
-    let keys: Vec<_> = expected.keys().chain(others).copied().collect();
-    let mut calls = 0;
-    postings.lookup_all(&keys, |i, hits| {
-        assert_eq!(i, calls);
-        calls += 1;
-        let wanted = expected.get(&keys[i]).map_or(&[][..], |hits| hits);
-        assert_eq!(hits.len(), wanted.len(), "k {k}, key {}", keys[i]);
-        assert!(hits.eq(wanted.iter().copied()), "k {k}, key {}", keys[i]);
-        let alone = postings.lookup(keys[i]);
-        assert!(alone.eq(wanted.iter().copied()), "k {k}, key {}", keys[i]);
-    });
-    assert_eq!(calls, keys.len());
+    let mut keys: Vec<_> = expected.keys().chain(others).copied().collect();
+    if k < DnaKmer::MAX_K {
+        keys.extend(expected.keys().map(|key| key | 1 << (2 * k)));
+    }
+    for size in [FEW, keys.len().max(1)] {
+        for keys in keys.chunks(size) {
+            let mut calls = 0;
+            postings.lookup_all(keys, |i, hits| {
+                assert_eq!(i, calls);
+                calls += 1;
+                let wanted = expected.get(&keys[i]).map_or(&[][..], |hits| hits);
+                assert_eq!(hits.len(), wanted.len(), "k {k}, key {}", keys[i]);
+                assert!(hits.eq(wanted.iter().copied()), "k {k}, key {}", keys[i]);
+            });
+            assert_eq!(calls, keys.len());
+        }
+    }
+    for key in keys {
+        let wanted = expected.get(&key).map_or(&[][..], |hits| hits);
+        let alone = postings.lookup(key);
+        assert!(alone.eq(wanted.iter().copied()), "k {k}, key {key}");
+    }
     postings
 }
 
@@ -318,7 +328,8 @@ fn calls_for_any_number_of_keys() {
         .map(|i| (0, i as usize, i / 2, Strand::Forward))
         .collect();
     let postings = check(8, &seeds, &[]);
-    for len in [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK, 2 * BLOCK + 1] {
+    let lens = [FEW, MANY, 2 * MANY].map(|len| [len - 1, len, len + 1]);
+    for len in [0, 1].into_iter().chain(lens.into_iter().flatten()) {
         let keys: Vec<_> = (0..len as u64).map(|i| 3 * i).collect();
         let mut counts = Vec::new();
         postings.lookup_all(&keys, |i, hits| counts.push((i, hits.len())));

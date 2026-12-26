@@ -8,13 +8,16 @@ use super::low;
 use super::seeds::Sorted;
 
 /// Where the seeds of a key are, in 34 bits: the strand and place of a single one, or
-/// `LIST` and the start of a list.
-#[derive(Clone, Copy)]
+/// `LIST` and the start of a list. `NONE` has more bits.
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Value(u64);
 
 const LIST: u64 = 3;
 
 impl Value {
+    /// For a key without seeds.
+    pub(super) const NONE: Self = Self(u64::MAX);
+
     pub(super) fn single(seed: u64) -> Self {
         Self((seed & 3) << 32 | seed >> 2)
     }
@@ -24,10 +27,17 @@ impl Value {
     }
 
     #[inline(always)]
-    pub(super) fn start(self) -> Option<usize> {
-        (self.0 >> 32 == LIST).then_some(self.0 as u32 as usize)
+    pub(super) fn is_list(self) -> bool {
+        self.0 >> 32 == LIST
     }
 
+    /// Start of the list, if it is one.
+    #[inline(always)]
+    pub(super) fn start(self) -> usize {
+        self.0 as u32 as usize
+    }
+
+    /// The seed, if it is a single one.
     #[inline(always)]
     pub(super) fn seed(self) -> u64 {
         (self.0 & low(32)) << 2 | self.0 >> 32
@@ -40,7 +50,10 @@ pub(super) trait Line: Copy {
     fn put(&mut self, slot: usize, part: u64, value: Value);
     /// What a slot stores for a code, if it is `away` lines behind its home.
     fn part(code: u64, rest: u32, away: usize) -> u64;
-    fn find(&self, part: u64) -> Option<Value>;
+    /// The slot that stores a part, as a bit, or 0.
+    fn find(&self, part: u64) -> u32;
+    /// The value in a slot that `find` gave. For 0, that of any slot.
+    fn value(&self, found: u32) -> Value;
     /// Note that a code whose home is this line or an earlier one is in the next line.
     fn spill(&mut self);
     fn spilled(&self) -> bool;
@@ -71,12 +84,17 @@ impl Line for Narrow {
     }
 
     #[inline(always)]
-    fn find(&self, part: u64) -> Option<Value> {
+    fn find(&self, part: u64) -> u32 {
         let mut found = 0;
         for (i, slot) in self.0.iter().enumerate() {
             found |= u32::from(slot >> 35 == part) << i;
         }
-        (found != 0).then(|| Value(self.0[found.trailing_zeros() as usize & 7] & low(34)))
+        found
+    }
+
+    #[inline(always)]
+    fn value(&self, found: u32) -> Value {
+        Value(self.0[found.trailing_zeros() as usize & 7] & low(34))
     }
 
     fn spill(&mut self) {
@@ -127,17 +145,19 @@ impl Line for Wide {
     }
 
     #[inline(always)]
-    fn find(&self, part: u64) -> Option<Value> {
+    fn find(&self, part: u64) -> u32 {
         let mut found = 0;
         for (i, &code) in self.codes.iter().enumerate() {
             found |= u32::from(code == part) << i;
         }
-        found &= self.state >> USED;
-        (found != 0).then(|| {
-            let i = (found.trailing_zeros() as usize).min(4);
-            let kind = self.state >> (2 * i) & 3;
-            Value(u64::from(kind) << 32 | u64::from(self.values[i]))
-        })
+        found & self.state >> USED
+    }
+
+    #[inline(always)]
+    fn value(&self, found: u32) -> Value {
+        let i = (found.trailing_zeros() as usize).min(4);
+        let kind = self.state >> (2 * i) & 3;
+        Value(u64::from(kind) << 32 | u64::from(self.values[i]))
     }
 
     fn spill(&mut self) {
@@ -218,17 +238,38 @@ impl Plan {
         slot
     }
 
+    /// The value of a code, or `NONE`.
     #[inline(always)]
-    pub(super) fn find<L: Line>(&self, lines: &[L], code: u64, home: usize) -> Option<Value> {
+    pub(super) fn find<L: Line>(&self, lines: &[L], code: u64, home: usize) -> Value {
         let mut away = 0;
         loop {
             let line = &lines[home + away];
             let found = line.find(L::part(code, self.rest, away));
-            if found.is_some() || !line.spilled() {
-                return found;
+            if found != 0 {
+                return line.value(found);
+            }
+            if !line.spilled() {
+                return Value::NONE;
             }
             away += 1;
         }
+    }
+
+    /// One turn of `find`: the value in the line that is `away` behind the home, and whether
+    /// the search goes on. It takes no branch.
+    #[inline(always)]
+    pub(super) fn step<L: Line>(
+        &self,
+        lines: &[L],
+        code: u64,
+        home: usize,
+        away: usize,
+    ) -> (Value, bool) {
+        let line = &lines[home + away];
+        let found = line.find(L::part(code, self.rest, away));
+        let value = line.value(found);
+        let value = if found == 0 { Value::NONE } else { value };
+        (value, (found == 0) & line.spilled())
     }
 
     /// A writer that takes the codes in the same order.

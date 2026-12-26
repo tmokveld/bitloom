@@ -83,8 +83,10 @@ mod seeds;
 #[cfg(test)]
 mod tests;
 
-/// Keys that are looked up together.
-const BLOCK: usize = 64;
+/// Keys that are looked up together. The reads of many keys overlap more, but their arrays
+/// take time to set up, which a call with few keys does not make up for.
+const FEW: usize = 64;
+const MANY: usize = 256;
 
 /// A length that is not supported, or too much for one index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -279,8 +281,9 @@ impl Postings {
     // Without `always` it stays a call, which makes single lookups 1.6 times as slow.
     #[inline(always)]
     pub fn lookup(&self, key: u64) -> Hits<'_> {
+        // A longer key would lose its first bases and could match another one.
         let value = if key > low(self.plan.bits) {
-            None
+            Value::NONE
         } else {
             let code = scramble(key, self.plan.bits);
             let home = self.plan.home(code);
@@ -295,71 +298,140 @@ impl Postings {
     /// Call `visit(i, hits)` for each of `keys` in turn, where `hits` are those of
     /// [`lookup`](Self::lookup) for `keys[i]`. There is a call for keys without hits too.
     ///
-    /// Collect at least the keys of a whole read. A few keys are not looked up faster than
-    /// one by one.
+    /// Collect the keys of at least one whole read. Calls with several hundred keys are
+    /// fastest, so put short reads together. A few keys are not looked up faster than one by
+    /// one.
     #[inline]
     pub fn lookup_all<'a>(&'a self, keys: &[u64], visit: impl FnMut(usize, Hits<'a>)) {
-        match &self.lines {
-            Lines::Narrow(lines) => self.blocks(lines, keys, visit),
-            Lines::Wide(lines) => self.blocks(lines, keys, visit),
+        if keys.len() <= FEW {
+            self.blocks::<FEW>(keys, visit);
+        } else {
+            self.blocks::<MANY>(keys, visit);
         }
     }
 
-    /// Each step reads one thing for all keys of a block. The processor then waits for all
-    /// of them together, which it cannot do if each read is followed by its evaluation.
     #[inline(always)]
-    fn blocks<'a, L: Line>(
-        &'a self,
-        lines: &[L],
-        keys: &[u64],
-        mut visit: impl FnMut(usize, Hits<'a>),
-    ) {
-        let (mut codes, mut homes) = ([0; BLOCK], [0; BLOCK]);
-        let (mut read, mut values) = ([0; BLOCK], [None; BLOCK]);
-        for (block, keys) in keys.chunks(BLOCK).enumerate() {
-            for (i, &key) in keys.iter().enumerate() {
-                codes[i] = scramble(key, self.plan.bits);
-                homes[i] = self.plan.home(codes[i]);
+    fn blocks<'a, const N: usize>(&'a self, keys: &[u64], mut visit: impl FnMut(usize, Hits<'a>)) {
+        let mut block = Block::<N>::new();
+        for (i, keys) in keys.chunks(N).enumerate() {
+            match &self.lines {
+                Lines::Narrow(lines) => block.find(self, lines, keys),
+                Lines::Wide(lines) => block.find(self, lines, keys),
             }
-            for (read, &home) in read.iter_mut().zip(&homes[..keys.len()]) {
-                *read = lines[home].touch();
-            }
-            // Without a use, the compiler could drop these reads.
-            black_box(&read);
-            for (i, &key) in keys.iter().enumerate() {
-                // A longer key would lose its first bases and could match another one.
-                values[i] = if key > low(self.plan.bits) {
-                    None
-                } else {
-                    self.plan.find(lines, codes[i], homes[i])
-                };
-            }
-            for (read, value) in read.iter_mut().zip(&values[..keys.len()]) {
-                *read = value
-                    .and_then(Value::start)
-                    .map_or(0, |start| self.lists[start]);
-            }
-            black_box(&read);
-            for (i, &value) in values[..keys.len()].iter().enumerate() {
-                visit(BLOCK * block + i, self.hits(value));
+            for (j, &value) in block.values[..keys.len()].iter().enumerate() {
+                visit(N * i + j, self.hits(value));
             }
         }
     }
 
     #[inline(always)]
-    fn hits(&self, value: Option<Value>) -> Hits<'_> {
-        let (single, list) = match value.map(|value| (value, value.start())) {
-            None => (None, &[][..]),
-            Some((value, None)) => (Some(value.seed()), &[][..]),
-            Some((_, Some(start))) => {
-                let count = self.lists[start] as usize;
-                (None, &self.lists[start + 1..][..count])
-            }
+    fn hits(&self, value: Value) -> Hits<'_> {
+        let (single, list) = if value == Value::NONE {
+            (None, &[][..])
+        } else if value.is_list() {
+            let start = value.start();
+            let count = self.lists[start] as usize;
+            (None, &self.lists[start + 1..][..count])
+        } else {
+            (Some(value.seed()), &[][..])
         };
         Hits {
             records: &self.records,
             single,
             list: list.iter(),
+        }
+    }
+}
+
+/// What is known about the keys of a block.
+struct Block<const N: usize> {
+    codes: [u64; N],
+    homes: [usize; N],
+    values: [Value; N],
+    /// Keys whose search goes on, or starts of lists.
+    left: [u32; N],
+    read: [u64; N],
+}
+
+impl<const N: usize> Block<N> {
+    fn new() -> Self {
+        Self {
+            codes: [0; N],
+            homes: [0; N],
+            values: [Value::NONE; N],
+            left: [0; N],
+            read: [0; N],
+        }
+    }
+
+    /// Find the values of up to `N` keys, and read the first word of their lists.
+    ///
+    /// Each step reads one thing for all keys that need it. The processor then waits for all
+    /// of them together, which it cannot do if each read is followed by its evaluation.
+    #[inline(never)]
+    fn find<L: Line>(&mut self, postings: &Postings, lines: &[L], keys: &[u64]) {
+        let plan = &postings.plan;
+        for (i, &key) in keys.iter().enumerate() {
+            self.codes[i] = scramble(key, plan.bits);
+            self.homes[i] = plan.home(self.codes[i]);
+        }
+        for (read, &home) in self.read.iter_mut().zip(&self.homes[..keys.len()]) {
+            *read = lines[home].touch();
+        }
+        // Without a use, the compiler could drop these reads.
+        black_box(&self.read);
+        if N <= FEW {
+            for (i, &key) in keys.iter().enumerate() {
+                self.values[i] = if key <= low(plan.bits) {
+                    plan.find(lines, self.codes[i], self.homes[i])
+                } else {
+                    Value::NONE
+                };
+            }
+        } else {
+            self.find_in_rounds(plan, lines, keys);
+        }
+        let mut count = 0;
+        for &value in &self.values[..keys.len()] {
+            self.left[count] = value.start() as u32;
+            count += usize::from(value.is_list());
+        }
+        for (read, &start) in self.read.iter_mut().zip(&self.left[..count]) {
+            *read = postings.lists[start as usize];
+        }
+        black_box(&self.read);
+    }
+
+    /// Compare all keys with their homes, then those whose search goes on with the next
+    /// lines, and so on. Which these are is noted without a branch: a wrong guess of the
+    /// processor would undo the reads that it has begun for the keys behind. With few keys,
+    /// it takes longer to wait for all of them.
+    #[inline(always)]
+    fn find_in_rounds<L: Line>(&mut self, plan: &Plan, lines: &[L], keys: &[u64]) {
+        let mut count = 0;
+        for (i, &key) in keys.iter().enumerate() {
+            let (value, on) = plan.step(lines, self.codes[i], self.homes[i], 0);
+            let fits = key <= low(plan.bits);
+            self.values[i] = if fits { value } else { Value::NONE };
+            self.left[count] = i as u32;
+            count += usize::from(on & fits);
+        }
+        let mut away = 0;
+        while count > 0 {
+            away += 1;
+            for (read, &i) in self.read.iter_mut().zip(&self.left[..count]) {
+                *read = lines[self.homes[i as usize] + away].touch();
+            }
+            black_box(&self.read);
+            let mut next = 0;
+            for at in 0..count {
+                let i = self.left[at] as usize;
+                let (value, on) = plan.step(lines, self.codes[i], self.homes[i], away);
+                self.values[i] = value;
+                self.left[next] = i as u32;
+                next += usize::from(on);
+            }
+            count = next;
         }
     }
 }
