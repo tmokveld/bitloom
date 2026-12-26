@@ -44,10 +44,12 @@ const fn price(strands: usize, long: bool, rule: u8) -> usize {
     let simd = cfg!(feature = "simd");
     if cfg!(target_feature = "avx2") {
         // Without `simd`, two halves of a k-mer cost more than the one word of the other loop.
-        match (WIDE && long && is_whole(rule), strands) {
-            (false, _) => 0,
-            (true, 2) => 12,
-            (true, _) => 11,
+        match (WIDE && long, is_whole(rule), strands) {
+            (false, _, _) => 0,
+            (true, false, 2) => 10,
+            (true, false, _) => 9,
+            (true, true, 2) => 12,
+            (true, true, _) => 11,
         }
     } else if simd && cfg!(target_feature = "simd128") {
         0
