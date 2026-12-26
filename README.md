@@ -254,7 +254,8 @@ fn main() -> Result<(), Error> {
 - **Order:** Matches come in the order of what follows them, not of their places. Sort them if you need that. The first few are no fair sample of all.
 - **Many patterns:** `find_all`, `find_all_both` and `locate_all` are several times as fast as single calls if the index does not fit the caches.
 - **Memory:** About 0.6 bytes for each base, and a little more for each record and each row of breaks. Building takes about 8 bytes for each base.
-- **Limits:** The records can have 2^32 positions together, which is enough for one strand of a human genome. `finish` returns an error if they have more. An index cannot be saved to a file yet.
+- **Limits:** The records can have 2^32 positions together, which is enough for one strand of a human genome. `finish` returns an error if they have more.
+- **Files:** `write_to` saves an index and `read_from` loads it, on any machine. That takes far less time and memory than to build it again. Changed and missing bytes give an error, and so does another version of the format. Save the names of the records with it, as bytes of your own. To replace a file safely, write to a new one and rename it.
 - **Or postings:** If all patterns are seeds of one length, postings are many times as fast, but larger if many seeds are kept.
 
 ## Reusable DNA records

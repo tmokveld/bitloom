@@ -5,6 +5,9 @@ use crate::dna::{PackedDna, Record};
 use crate::hash::mix64;
 use std::collections::BTreeSet;
 
+mod file;
+mod fixed;
+
 struct Rng(u64);
 
 impl Rng {
@@ -92,8 +95,13 @@ impl Reference {
     }
 }
 
-/// Every way to search for `patterns`.
+/// Every way to search for `patterns`, then the same in an index that was saved and loaded.
 fn check(reference: &Reference, index: &FmIndex, patterns: &[Vec<u8>]) {
+    check_one(reference, index, patterns);
+    check_one(reference, &file::reload(index), patterns);
+}
+
+fn check_one(reference: &Reference, index: &FmIndex, patterns: &[Vec<u8>]) {
     let expected: Vec<_> = patterns.iter().map(|p| reference.matches(p)).collect();
     let reversed: Vec<_> = patterns
         .iter()
@@ -201,7 +209,7 @@ fn all_short_records() {
     for first in &texts {
         for second in texts.iter().step_by(3) {
             let reference = Reference::new(vec![(0, first.clone()), (1, second.clone())]);
-            let index = reference.index();
+            let index = file::reload(&reference.index());
             for pattern in &patterns {
                 let expected = reference.matches(pattern);
                 assert!(index.find(pattern).eq(expected), "{first:?} {second:?}");

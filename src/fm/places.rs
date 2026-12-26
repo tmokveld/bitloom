@@ -1,6 +1,9 @@
 //! Where some of the rows are. The others are found from these.
+//!
+//! Files contain all of it. A change needs a new version of the format.
 
 use super::fronts::below;
+use core::array;
 
 /// Every place that is a multiple of this is stored.
 pub(super) const STEP: u32 = 32;
@@ -12,15 +15,30 @@ const COUNT: usize = 32;
 /// First how many rows before this line are marked, then a bit for each row.
 #[derive(Clone, Copy)]
 #[repr(align(64))]
-struct Marks([u64; 8]);
+pub(super) struct Marks([u64; 8]);
 
 const _: () = assert!(size_of::<Marks>() == 64);
 
+impl Marks {
+    pub(super) fn to_bytes(self) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        for (to, word) in bytes.as_chunks_mut().0.iter_mut().zip(self.0) {
+            *to = word.to_le_bytes();
+        }
+        bytes
+    }
+
+    pub(super) fn from_bytes(bytes: &[u8; 64]) -> Self {
+        let words = bytes.as_chunks().0;
+        Self(array::from_fn(|i| u64::from_le_bytes(words[i])))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Places {
-    marks: Vec<Marks>,
+    pub(super) marks: Vec<Marks>,
     /// The places of the marked rows in order.
-    places: Vec<u32>,
+    pub(super) places: Vec<u32>,
 }
 
 impl Places {
@@ -44,6 +62,24 @@ impl Places {
         let marks = marks.collect();
         places.shrink_to_fit();
         Self { marks, places }
+    }
+
+    /// Whether the numbers in all marks agree with their bits, so that every marked row has a
+    /// place, and whether places are before `end`.
+    pub(super) fn is_sound(&self, rows: usize, end: u64) -> bool {
+        let (mut before, mut sound) = (0u64, true);
+        for (Marks(marks), begin) in self.marks.iter().zip((0..).step_by(ROWS)) {
+            sound &= marks[0] & below(COUNT) == before & below(COUNT);
+            let used = COUNT + ROWS.min(rows - begin);
+            for (word, &marks) in marks.iter().enumerate() {
+                sound &= marks & !below(used.saturating_sub(64 * word)) == 0;
+                before += u64::from(marks.count_ones());
+            }
+            before -= u64::from((marks[0] & below(COUNT)).count_ones());
+        }
+        let place =
+            |sound, &place: &u32| sound & (u64::from(place) < end) & place.is_multiple_of(STEP);
+        sound && before == self.places.len() as u64 && self.places.iter().fold(true, place)
     }
 
     /// The place of a row if it is stored.

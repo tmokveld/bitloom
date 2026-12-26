@@ -89,8 +89,44 @@
 //! Records can have up to 2^32 positions together, and up to 2^32 - 2 bases, counting one
 //! more for each break, row of breaks or end of a record between two of them. One strand of
 //! a human genome fits.
+//!
+//! # Files
+//!
+//! [`write_to`](FmIndex::write_to) saves an index and [`read_from`](FmIndex::read_from) loads
+//! it, on any machine. That takes far less time and memory than to build it again. The file
+//! also holds bytes of your own. Use them for what the index does not know, such as the names
+//! of the records and their lengths.
+//!
+//! ```
+//! use bitloom::fm::{FmIndex, FmIndexBuilder};
+//! use std::fs::{self, File};
+//!
+//! let mut builder = FmIndexBuilder::new();
+//! builder.add(0, b"ACGTNACG");
+//! builder.add(1, b"TTACG");
+//! let index = builder.finish()?;
+//!
+//! // Write to a new file first, so that a failure leaves an older index as it is.
+//! let path = std::env::temp_dir().join(format!("bitloom-fm-{}.bli", std::process::id()));
+//! let new = path.with_extension("new");
+//! let mut file = File::create(&new)?;
+//! index.write_to(&mut file, b"chr1 chr2")?;
+//! file.sync_all()?;
+//! fs::rename(&new, &path)?;
+//!
+//! let (loaded, metadata) = FmIndex::read_from(File::open(&path)?)?;
+//! assert_eq!(metadata, b"chr1 chr2");
+//! assert!(loaded.find(b"ACG").eq(index.find(b"ACG")));
+//! # fs::remove_file(&path)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Temporary files and renaming are left to you, as the example shows. A file can be read
+//! only by versions of this crate with the same version of the format. Others give an error,
+//! and the index has to be built again.
 
 use crate::dna::Record;
+pub use crate::file::ReadError;
 use crate::records::{Records, RecordsBuilder};
 use crate::suffix;
 use core::iter::FusedIterator;
@@ -100,6 +136,7 @@ use fronts::{Front, Fronts};
 use places::Places;
 use search::{Search, is_palindrome};
 
+mod file;
 mod fronts;
 mod places;
 mod search;
@@ -320,7 +357,7 @@ fn translate(sequence: &Record<'_>, start: usize, symbols: &mut [u8]) {
     }
 }
 
-/// Finds patterns in a set of records, from an [`FmIndexBuilder`].
+/// Finds patterns in a set of records, from an [`FmIndexBuilder`] or a file.
 ///
 /// See the [module](self) for what a match is. Threads can share an index.
 #[derive(Clone)]
@@ -499,14 +536,14 @@ impl FmIndex {
     /// The place of a row that begins with a base. Goes to the row of the suffix that is one
     /// base longer until its place is stored or a run begins.
     fn walk(&self, mut row: usize) -> u32 {
-        let mut steps = 0;
-        loop {
+        for steps in 0..places::STEP {
             match self.stored(row) {
-                Ok(place) => return place + steps,
+                Ok(place) => return place.saturating_add(steps),
                 Err(longer) => row = longer,
             }
-            steps += 1;
         }
+        // Only in a file made up on purpose, in which it could go on for ever.
+        0
     }
 
     /// The same for all of `rows`, which are replaced by their places.
@@ -514,13 +551,13 @@ impl FmIndex {
     fn walk_all(&self, rows: &mut [u32]) {
         let mut active: [u8; MANY] = core::array::from_fn(|i| i as u8);
         let (mut count, mut steps) = (rows.len(), 0);
-        while count > 0 {
+        while count > 0 && steps < places::STEP {
             let mut left = 0;
             for at in 0..count {
                 let i = active[at];
                 let row = &mut rows[usize::from(i)];
                 match self.stored(*row as usize) {
-                    Ok(place) => *row = place + steps,
+                    Ok(place) => *row = place.saturating_add(steps),
                     Err(longer) => {
                         *row = longer as u32;
                         active[left] = i;
@@ -530,6 +567,9 @@ impl FmIndex {
             }
             count = left;
             steps += 1;
+        }
+        for &i in &active[..count] {
+            rows[usize::from(i)] = 0;
         }
     }
 
@@ -547,7 +587,9 @@ impl FmIndex {
 
     #[inline]
     fn place(&self, place: u32) -> Match {
-        let (record, start) = self.records.locate(place);
+        // Only in a file made up on purpose it can be behind the end.
+        let last = (self.records.end - 1) as u32;
+        let (record, start) = self.records.locate(place.min(last));
         Match { record, start }
     }
 }
