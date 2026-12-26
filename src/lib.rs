@@ -15,6 +15,7 @@
 
 mod block;
 pub mod dna;
+mod file;
 pub mod fm;
 pub mod format;
 pub mod hash;

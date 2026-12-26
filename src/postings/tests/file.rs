@@ -2,12 +2,13 @@
 //!
 //! `check` also saves, loads and looks up again whatever the other tests build.
 
-use super::super::file::{BUFFER, Checksum, HEADER, ReadError};
 use super::super::fill;
 use super::super::lines::{Plan, Value};
 use super::*;
+use crate::file::tests::{Slow, seal, set, word};
+use crate::file::{BUFFER, ReadError};
 use std::error::Error as _;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::ErrorKind;
 
 fn save(postings: &Postings, metadata: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -90,39 +91,6 @@ fn small(wide: bool) -> Postings {
     };
     assert_eq!(spilled, [true; 2]);
     if wide { wider } else { postings }
-}
-
-fn word(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(*bytes[at..].first_chunk().unwrap())
-}
-
-fn set(bytes: &mut [u8], at: usize, word: u64) {
-    bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
-}
-
-/// Where the checksums are, as far as the length of the metadata allows.
-fn seals(bytes: &[u8]) -> Vec<usize> {
-    let metadata = u128::from(word(bytes, 32));
-    let end = HEADER as u128 + 8 + (metadata + 8).next_multiple_of(64);
-    let mut ends = vec![HEADER + 8];
-    ends.extend(usize::try_from(end).ok().filter(|&end| end < bytes.len()));
-    ends.push(bytes.len());
-    ends.into_iter().map(|end| end - 8).collect()
-}
-
-/// Correct all checksums.
-fn seal(bytes: &mut [u8]) {
-    let seals = seals(bytes);
-    seals.iter().for_each(|&at| set(bytes, at, 0));
-    let sum = |at: usize| {
-        let mut sum = Checksum::new();
-        sum.add(&bytes[..at + 8]);
-        sum.get()
-    };
-    let sums: Vec<_> = seals.iter().map(|&at| sum(at)).collect();
-    for (at, sum) in seals.into_iter().zip(sums) {
-        set(bytes, at, sum);
-    }
 }
 
 /// If this fails, files that others have saved can no longer be read, or would give wrong hits.
@@ -493,9 +461,9 @@ fn no_records_with_places() {
 fn other_files_and_versions() {
     let bytes = save(&small(false), b"");
     for (at, name) in [
-        (0, "NotPostings"),
+        (0, "NotAnIndex"),
         (8, "Envelope(3)"),
-        (12, "NotPostings"),
+        (12, "OtherKind(3)"),
         (16, "Version(3)"),
     ] {
         let mut other = bytes.clone();
@@ -510,65 +478,15 @@ fn other_files_and_versions() {
     }
     // What the kind means depends on the envelope, and the version on the kind.
     let mut other = bytes.clone();
-    for (at, name) in [(16, "Version(3)"), (12, "NotPostings"), (8, "Envelope(3)")] {
+    for (at, name) in [(16, "Version(3)"), (12, "OtherKind(3)"), (8, "Envelope(3)")] {
         other[at] += 2;
         let error = Postings::read_from(&other[..]).unwrap_err();
         assert_eq!(format!("{error:?}"), name);
     }
     let error = Postings::read_from(&b">chr1\nACGT\n"[..]).unwrap_err();
-    assert!(matches!(error, ReadError::NotPostings));
+    assert!(matches!(error, ReadError::NotAnIndex));
     let error = Postings::read_from(&b""[..]).unwrap_err();
-    assert_eq!(error.to_string(), "the postings are damaged or incomplete");
-}
-
-/// Takes and gives one byte at a time and is interrupted before every second one. After `left`
-/// bytes it fails.
-struct Slow<T> {
-    inner: T,
-    left: usize,
-    ready: bool,
-    flushed: bool,
-}
-
-impl<T> Slow<T> {
-    fn new(inner: T, left: usize) -> Self {
-        Self {
-            inner,
-            left,
-            ready: false,
-            flushed: false,
-        }
-    }
-
-    fn turn(&mut self) -> io::Result<()> {
-        self.ready = !self.ready;
-        if !self.ready {
-            return Err(ErrorKind::Interrupted.into());
-        }
-        self.left = self.left.checked_sub(1).ok_or(ErrorKind::StorageFull)?;
-        Ok(())
-    }
-}
-
-impl Read for Slow<&[u8]> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.turn()?;
-        let len = buffer.len().min(1);
-        self.inner.read(&mut buffer[..len])
-    }
-}
-
-impl Write for Slow<Vec<u8>> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.turn()?;
-        self.inner.write(&bytes[..bytes.len().min(1)])
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.flushed = true;
-        self.left.checked_sub(1).ok_or(ErrorKind::StorageFull)?;
-        Ok(())
-    }
+    assert_eq!(error.to_string(), "the index is damaged or incomplete");
 }
 
 #[test]

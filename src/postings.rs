@@ -105,13 +105,13 @@
 //! only by versions of this crate with the same version of the format. Others give an error,
 //! and the index has to be built again.
 
+pub use crate::file::ReadError;
 use crate::kmer::{DnaKmer, Strand};
 use crate::records::{Records, RecordsBuilder};
 use core::fmt;
 use core::hint::black_box;
 use core::iter::FusedIterator;
 use core::slice;
-pub use file::ReadError;
 use lines::{Extent, Line, Narrow, Plan, Value, Wide};
 use seeds::{Seed, Seeds, Sorted};
 
