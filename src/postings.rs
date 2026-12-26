@@ -106,18 +106,17 @@
 //! and the index has to be built again.
 
 use crate::kmer::{DnaKmer, Strand};
+use crate::records::{Records, RecordsBuilder};
 use core::fmt;
 use core::hint::black_box;
 use core::iter::FusedIterator;
 use core::slice;
 pub use file::ReadError;
 use lines::{Extent, Line, Narrow, Plan, Value, Wide};
-use records::{Records, RecordsBuilder};
 use seeds::{Seed, Seeds, Sorted};
 
 mod file;
 mod lines;
-mod records;
 mod seeds;
 #[cfg(test)]
 mod tests;

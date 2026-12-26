@@ -20,6 +20,7 @@ pub mod hash;
 pub mod kmer;
 pub mod minimizer;
 pub mod postings;
+mod records;
 mod select;
 pub mod spaced;
 pub mod syncmer;

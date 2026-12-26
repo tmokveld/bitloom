@@ -28,10 +28,10 @@
 //! contradict the first.
 
 use super::lines::{Line, Narrow, Plan, Wide};
-use super::records::Records;
 use super::{Lines, Postings};
 use crate::hash::mix64;
 use crate::kmer::DnaKmer;
+use crate::records::Records;
 use core::ops::Range;
 use core::{array, fmt};
 use std::io::{self, Read, Write};
