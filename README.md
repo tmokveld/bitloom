@@ -3,7 +3,7 @@
 [![CI](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers and syncmers**, and for looking up where such seeds occur. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
+Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers and syncmers**, and for finding where such seeds or patterns of any length occur. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
 
 ## Rust API
 
@@ -220,6 +220,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Files:** `write_to` saves postings and `read_from` loads them, on any machine. Changed and missing bytes give an error, and so does another version of the format. Save the scanner, its lengths and the names of the records with them, as bytes of your own. To replace a file safely, write to a new one and rename it.
 - **Threads:** They can share postings. For a small set of seeds, a `HashMap` with `hash::Mix` does as well.
 
+## FM-index
+
+An FM-index finds exact matches of patterns of **any length** in a set of records. An `FmIndexBuilder` takes whole records, not seeds. `finish` sorts all their suffixes, and the result is read-only.
+
+```rust
+use bitloom::fm::{Error, FmIndexBuilder, Match};
+
+fn main() -> Result<(), Error> {
+    let mut builder = FmIndexBuilder::new();
+    builder.add(0, b"ACGTNACG");
+    builder.add(1, b"TTACG");
+    let index = builder.finish()?;
+
+    let matches = index.find(b"acg");
+    assert_eq!(matches.len(), 3); // Known without looking for the places.
+    let mut places: Vec<Match> = matches.collect();
+    places.sort(); // By record, then start.
+    assert_eq!(places[1], Match { record: 0, start: 5 });
+    assert_eq!(index.find(b"TACG").len(), 1); // Not across the N.
+    assert_eq!(index.find(b"GTT").len(), 0); // Not from one record into the next.
+
+    let (forward, reverse) = index.find_both(b"CGT");
+    assert_eq!(forward.len(), 1);
+    assert_eq!(reverse.unwrap().len(), 3); // ACG
+    Ok(())
+}
+```
+
+- **Records:** You number them, in increasing order. They can be ASCII or packed, and so can patterns. Case makes no difference.
+- **Breaks:** No match contains an N or another byte that is no base, and none goes from one record into the next. A pattern with such a byte has no matches, and neither has an empty one.
+- **Strands:** The index holds the records as you give them. `find_both` also searches the reverse complement of a pattern. It gives `None` for that if both are the same, so that no match comes twice.
+- **Order:** Matches come in the order of what follows them, not of their places. Sort them if you need that. The first few are no fair sample of all.
+- **Many patterns:** `find_all`, `find_all_both` and `locate_all` are several times as fast as single calls if the index does not fit the caches.
+- **Memory:** About 0.6 bytes for each base, and a little more for each record and each row of breaks. Building takes about 8 bytes for each base.
+- **Limits:** The records can have 2^32 positions together, which is enough for one strand of a human genome. `finish` returns an error if they have more. An index cannot be saved to a file yet.
+- **Or postings:** If all patterns are seeds of one length, postings are many times as fast, but larger if many seeds are kept.
+
 ## Reusable DNA records
 
 `PackedDna` owns a normalized record, independent of k. `view()` borrows it; `slice(start..end)` returns a new `PackedDnaView` in constant time, even across byte boundaries. A view is `Copy` and borrows only the backing storage. Its positions and nested ranges start at **zero in that view**. Add the slice start to recover a parent coordinate. Reversed and out-of-bounds ranges return `None`; an empty range at the end is valid.
@@ -286,6 +323,6 @@ cargo bench --locked --manifest-path tools/kmer-bench/Cargo.toml --features simd
 
 ## Scope
 
-Packed DNA is usable without seeding or indexing, and postings do not depend on how seeds are selected. Other seed families, other indexes, exact and approximate search, and candidate discovery are not implemented.
+Packed DNA is usable without seeding or indexing, and postings do not depend on how seeds are selected. An FM-index does not need seeds. Other seed families, other indexes, approximate search, and candidate discovery are not implemented.
 
 [MIT license](LICENSE)

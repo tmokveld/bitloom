@@ -1,7 +1,7 @@
 //! Pack reusable DNA records with [`dna`], scan contiguous words with
 //! [`kmer`] and gapped words with [`spaced`], or select some of the words with
 //! [`minimizer`] or [`syncmer`]. Look up where any of them occur with
-//! [`postings`].
+//! [`postings`], or find patterns of any length with [`fm`].
 //!
 //! Use [`kmer::DnaKmer`] for a single word and [`kmer::DnaKmers`] for a
 //! resumable rolling scan. For whole records, use a
@@ -15,6 +15,7 @@
 
 mod block;
 pub mod dna;
+pub mod fm;
 pub mod format;
 pub mod hash;
 pub mod kmer;
@@ -23,6 +24,7 @@ pub mod postings;
 mod records;
 mod select;
 pub mod spaced;
+mod suffix;
 pub mod syncmer;
 mod window;
 
