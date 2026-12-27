@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Compare this checkout with another revision of Bitloom.
 
-Both libraries are built with the benchmark of this checkout, and their
+Both libraries are built with the benchmarks of this checkout, and their
 binaries take turns. Prints a Markdown report of the change in speed. With
 more than one set of features, all binaries take turns, and a further report
 compares each set with the first.
+
+A benchmark can use functions that the other revision does not have yet. Its
+cases are then left out of the comparison with that one.
 """
 
 import argparse
@@ -13,6 +16,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import median
@@ -20,35 +24,46 @@ from statistics import median
 BENCH = Path(__file__).resolve().parent
 ROOT = BENCH.parents[1]
 WORK = BENCH / "target" / "compare"
+BENCHES = "kmers", "seeds"
 
 
 def git(*args):
     return subprocess.check_output(["git", "-C", ROOT, *args], text=True).strip()
 
 
-def build(bench, features, target):
-    """The path of the benchmark binary."""
-    command = ["cargo", "bench", "--locked", "--no-run", "--bench", "kmers",
-               "--features", "" if features == "default" else features, "--message-format", "short"]
+def build(source, features, target):
+    """The paths of the benchmark binaries by name, without those that do not build."""
     env = os.environ | {"CARGO_TARGET_DIR": str(target)}
-    log = subprocess.run(command, cwd=bench, env=env, check=True, text=True,
-                         stderr=subprocess.PIPE).stderr
-    # Cargo ends with "Executable benches/... (path)".
-    return bench / log.rsplit("(", 1)[1].split(")")[0]
+    binaries = {}
+    for bench in BENCHES:
+        command = ["cargo", "bench", "--locked", "--no-run", "--bench", bench,
+                   "--features", "" if features == "default" else features, "--message-format", "short"]
+        cargo = subprocess.run(command, cwd=source, env=env, text=True, stderr=subprocess.PIPE)
+        if cargo.returncode == 0:
+            # Cargo ends with "Executable benches/... (path)".
+            binaries[bench] = source / cargo.stderr.rsplit("(", 1)[1].split(")")[0]
+        else:
+            print(f"{bench} in {source}, {features} features:\n{cargo.stderr}", file=sys.stderr)
+    return binaries
 
 
-def run(binary, output):
-    text = subprocess.check_output([binary, "--bench"], text=True)
-    if output:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(text)
-    rows = csv.DictReader(text.splitlines())
-    return {(r["workload"], int(r["k"]), r["operation"]): float(r["Mbase/s"]) for r in rows}
+def run(binaries, output):
+    """The rate of each case in all of the binaries."""
+    rates = {}
+    for bench, binary in binaries.items():
+        text = subprocess.check_output([binary, "--bench"], text=True)
+        if output:
+            output.mkdir(parents=True, exist_ok=True)
+            (output / f"{bench}.csv").write_text(text)
+        for r in csv.DictReader(text.splitlines()):
+            rates[r["workload"], int(r["k"]), r["operation"]] = float(r["Mbase/s"])
+    return rates
 
 
 def report(title, laps, old, new, threshold):
     """Print how fast `new` is compared to `old` in each of the laps."""
-    ratios = {case: [lap[new][case] / lap[old][case] for lap in laps] for case in laps[0][new]}
+    cases = [case for case in laps[0][new] if case in laps[0][old]]
+    ratios = {case: [lap[new][case] / lap[old][case] for lap in laps] for case in cases}
     middle = {case: median(r) for case, r in ratios.items()}
     limit = 1 + threshold / 100
     slower = [c for c, r in ratios.items() if middle[c] < 1 / limit and max(r) < 1]
@@ -60,6 +75,8 @@ def report(title, laps, old, new, threshold):
           f"{len(slower)} slower and {len(faster)} faster by more than {threshold:g}% "
           f"and in each of {len(laps)} laps. If the code of an operation did not change, "
           f"its speed can still move with the address of its loop.\n")
+    if missing := len(laps[0][new]) - len(cases):
+        print(f"**{missing} cases were left out.** Their benchmark does not build with the old revision.\n")
     if slower or faster:
         print("| Workload | k | Operation | Old Mbase/s | New Mbase/s | Speed | Range |")
         print("|---|---|---|---|---|---|---|")
@@ -88,17 +105,21 @@ def main():
     # With the current time instead of that of the commit. Cargo would take an
     # older base than the last one for unchanged, and not build it.
     subprocess.run(["tar", "-x", "-m", "-C", old], input=archive.stdout, check=True)
-    shutil.copy(BENCH / "bench.rs", old / "tools" / "kmer-bench" / "bench.rs")
-
     sources = {"old": old / "tools" / "kmer-bench", "new": BENCH}
+    # Not the lockfile, which has the version of the library.
+    for file in [BENCH / "Cargo.toml", *BENCH.glob("*.rs")]:
+        shutil.copy(file, sources["old"])
     cases = [(features, version) for features in args.features for version in sources]
     with ThreadPoolExecutor() as pool:
         builds = {(f, v): pool.submit(build, sources[v], f, WORK / f"{v}-{f}") for f, v in cases}
         binaries = {case: job.result() for case, job in builds.items()}
+    for (features, version), built in binaries.items():
+        if not built or version == "new" and len(built) < len(BENCHES):
+            sys.exit(f"The benchmarks do not build with the {version} revision, {features} features.")
     laps = []
     for lap in range(args.laps):
         order = cases if lap % 2 == 0 else cases[::-1]
-        saved = {(f, v): args.save and args.save / f / f"{v}-{lap}.csv" for f, v in order}
+        saved = {(f, v): args.save and args.save / f / f"{v}-{lap}" for f, v in order}
         laps.append({case: run(binaries[case], saved[case]) for case in order})
 
     head = git("rev-parse", "--short", "HEAD")

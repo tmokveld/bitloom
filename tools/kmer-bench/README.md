@@ -1,6 +1,6 @@
-# DNA k-mer throughput
+# DNA scan throughput
 
-Run from the repository root with an idle machine. The harness uses only the standard library and the local Bitloom crate. It has its own manifest, target directory and lockfile.
+Two benchmarks share their records and clock: `kmers` for scans of all k-mers and of masks, and `seeds` for minimizers and syncmers. Run them from the repository root with an idle machine. They use only the standard library and the local Bitloom crate, and have their own manifest, target directory and lockfile.
 
 ```sh
 bench=tools/kmer-bench/Cargo.toml
@@ -11,18 +11,22 @@ rustc -Vv
 mkdir -p target
 cargo bench --locked --manifest-path "$bench" --bench kmers > target/kmers.csv
 cargo bench --locked --manifest-path "$bench" --features simd --bench kmers > target/kmers-simd.csv
+cargo bench --locked --manifest-path "$bench" --bench seeds > target/seeds.csv
+cargo bench --locked --manifest-path "$bench" --features simd --bench seeds > target/seeds-simd.csv
 ```
 
-Record the revision, CPU, compiler and `RUSTFLAGS` with the CSV. The bench profile uses thin LTO and one codegen unit. Compare runs using the same flags and hardware, preferably alternating binaries across several launches. `compare.py` does that for this checkout and another revision, and reports the cases that changed by more than 10% in every lap:
+Record the revision, CPU, compiler and `RUSTFLAGS` with the CSV. The bench profile uses thin LTO and one codegen unit. Compare runs using the same flags and hardware, preferably alternating binaries across several launches. `compare.py` does that with both benchmarks for this checkout and another revision, and reports the cases that changed by more than 10% in every lap:
 
 ```sh
 python3 tools/kmer-bench/compare.py main --features simd
 python3 tools/kmer-bench/compare.py main --features default simd
 ```
 
-The second form also compares the two sets of features with each other. All four binaries take turns, so their rates are from one machine. The [benchmark workflow](../../.github/workflows/benchmark.yml) runs it for each push to main and each pull request. `--save` keeps the rates of every lap.
+The second form also compares the two sets of features with each other. All binaries take turns, so their rates are from one machine. The [benchmark workflow](../../.github/workflows/benchmark.yml) runs it for each push to main and each pull request. `--save` keeps the rates of every lap.
 
-## What is timed
+Both revisions are timed with the benchmarks of this checkout. If one of these uses a function that the other revision does not have yet, its cases are left out and the report says so.
+
+## K-mers and masks
 
 | Operation | Per record |
 |---|---|
@@ -51,15 +55,30 @@ Each pass folds keys and record-relative starts into a wrapping checksum, also i
 
 The masks have a weight of 22 and a span of 31, and k in their rows is the weight. Their scans are checked against `Mask::encode` on every window and on the complemented record.
 
-For each operation the harness warms up by doubling the number of passes until a sample takes at least 4 ms. It then rotates the order over as many rounds as there are operations, thirteen or twelve for masks, and reports rates from the median elapsed time. `Mbase/s` counts millions of **logical positions** per second, including invalid bytes and incomplete windows, not packed bytes read. `Mkey/s` counts millions of **emitted windows** per second, once per pair for both-strand scans and once per mask. Neither includes data generation, validation, parsing or I/O.
+For each operation both benchmarks warm up by doubling the number of passes until a sample takes at least 4 ms. They then rotate the order over as many rounds as there are operations: thirteen, twelve for masks and eight for seeds. They report rates from the median elapsed time. `Mbase/s` counts millions of **logical positions** per second, including invalid bytes and incomplete windows, not packed bytes read. `Mkey/s` counts millions of **emitted windows** per second, once per pair for both-strand scans and once per mask. Neither includes data generation, validation, parsing or I/O.
+
+## Minimizers and syncmers
+
+[Each operation](seeds.rs) writes the starts of its hits to a vector with `positions`. The vector and the scanner are kept from record to record.
+
+| Operation | Scanner |
+|---|---|
+| `minimizer-forward`, `minimizer-canonical` | `new` of `MinimizerScanner` and `CanonicalMinimizerScanner` |
+| `modulo-forward`, `modulo-canonical` | `modulo` of the same two, which selects fewer k-mers |
+| `closed-forward`, `closed-canonical` | `closed` of `SyncmerScanner` and `CanonicalSyncmerScanner` |
+| `open-forward`, `open-canonical` | `open` of the same two |
+
+They run on `uniform`, `reads150` and `mixed-n` with two shapes: k=15 with w=10 or s=5, and k=31 with w=11 or s=21. The hash takes another path above 16 bases, and only the first window can have a draw between the strands. Records of 150 bases are near the length at which scanners change from one loop to another, so the loop they get differs between builds and shapes.
+
+Before timing, all hits are checked against the documented rule, applied to one window at a time. Only the rates of one operation are comparable, since each selects other k-mers. `Mkey/s` counts hits.
 
 ## Fixed workloads
 
-Masks are timed on `uniform` and `mixed-n`. [The generator](bench.rs) uses xorshift32 with seed `0x6b6d6572` and 307,200 input bytes per pass.
+Masks are timed on `uniform` and `mixed-n`. [The generator](shared.rs) uses xorshift32 with seed `0x6b6d6572` and 307,200 input bytes per pass.
 
-- `uniform`: one pseudorandom ACGT record at k=1, 15, 31 and 32. The endpoints exercise the smallest and full-width masks.
-- `reads150`: the same bytes as 2,048 separate 150-base reads at k=31. No windows cross record boundaries.
-- `mixed-n`: one mixed-case record with approximately 1% N at k=31. A single break can remove 31 overlapping windows.
-- `repeat`: alternating AT at k=32. Every word is a reverse-complement palindrome.
+- `uniform`: one pseudorandom ACGT record, for `kmers` at k=1, 15, 31 and 32. The endpoints exercise the smallest and full-width masks.
+- `reads150`: the same bytes as 2,048 separate 150-base reads, for `kmers` at k=31. No windows cross record boundaries.
+- `mixed-n`: one mixed-case record with approximately 1% N, for `kmers` at k=31. A single break can remove 31 overlapping windows.
+- `repeat`: alternating AT, only for `kmers` at k=32. Every word is a reverse-complement palindrome.
 
 These are single-threaded, warm, synthetic scans. They measure neither whole-genome memory bandwidth nor performance on a particular sequencing platform. Small changes between runs are not evidence of a regression by themselves.

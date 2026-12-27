@@ -7,9 +7,10 @@ use bitloom::kmer::{
 use bitloom::spaced::{SpacedScanner, StrandPolicy};
 use std::cmp::Ordering;
 use std::hint::black_box;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-const TARGET: Duration = Duration::from_millis(4);
+mod shared;
+use shared::{complement, records, sample};
 
 #[derive(Clone, Copy)]
 enum Job {
@@ -176,21 +177,6 @@ fn canonical_fold(record: &[u8], k: usize) -> u64 {
         })
 }
 
-/// The other strand, without the packed reverse operation.
-fn complement(record: &[u8]) -> Vec<u8> {
-    record
-        .iter()
-        .rev()
-        .map(|byte| match byte.to_ascii_uppercase() {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'T' => b'A',
-            _ => b'N',
-        })
-        .collect()
-}
-
 // Check complete streams before timing. Read the opposite strand from a
 // separately complemented record.
 fn validate(record: &[u8], view: PackedDnaView<'_>, scanner: &DnaKmerScanner) -> usize {
@@ -337,30 +323,6 @@ fn validate_masks(record: &[u8], packed: Record<'_>, scanner: &SpacedScanner) ->
     [forward.len(), both.len(), canonical.len()]
 }
 
-/// Median seconds per pass of each job. `time` takes a job and a number of
-/// passes. The order of the jobs rotates from round to round.
-fn sample<const N: usize>(time: impl Fn(usize, usize) -> Duration) -> [f64; N] {
-    let passes: [usize; N] = std::array::from_fn(|i| {
-        let mut n = 1;
-        while time(i, n) < TARGET {
-            n *= 2;
-        }
-        n
-    });
-    let mut samples = [[Duration::ZERO; N]; N];
-    for (round, row) in samples.iter_mut().enumerate() {
-        for offset in 0..N {
-            let i = (round + offset) % N;
-            row[i] = time(i, passes[i]);
-        }
-    }
-    std::array::from_fn(|i| {
-        let mut times = samples.each_ref().map(|row| row[i]);
-        times.sort_unstable();
-        times[N / 2].as_secs_f64() / passes[i] as f64
-    })
-}
-
 fn measure(name: &str, data: &[u8], record_len: usize, k: usize) {
     let scanner = DnaKmerScanner::new(black_box(k)).unwrap();
     let images: Vec<_> = data.chunks(record_len).map(PackedDna::encode).collect();
@@ -445,31 +407,15 @@ fn measure_masks(name: &str, data: &[u8]) {
 }
 
 fn main() {
-    let mut state = 0x6b6d_6572_u32;
-    let mut draw = || {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        state
-    };
-    let mut data: Vec<u8> = (0..150 * 2048)
-        .map(|_| b"ACGT"[(draw() % 4) as usize])
-        .collect();
+    let [mut data, mixed] = records();
     println!("workload,k,operation,bases,windows,Mbase/s,Mkey/s");
     for k in [1, 15, 31, 32] {
         measure("uniform", &data, data.len(), k);
     }
     measure("reads150", &data, 150, 31);
     measure_masks("uniform", &data);
-    for byte in &mut data {
-        if draw().is_multiple_of(100) {
-            *byte = b'N';
-        } else if draw().is_multiple_of(2) {
-            *byte = byte.to_ascii_lowercase();
-        }
-    }
-    measure("mixed-n", &data, data.len(), 31);
-    measure_masks("mixed-n", &data);
+    measure("mixed-n", &mixed, mixed.len(), 31);
+    measure_masks("mixed-n", &mixed);
     for (i, byte) in data.iter_mut().enumerate() {
         *byte = b"AT"[i % 2];
     }

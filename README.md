@@ -360,11 +360,12 @@ cargo +1.91.1 test --locked --features simd
 
 [CI](.github/workflows/ci.yml) runs these on x86-64, ARM64 and WebAssembly.
 
-The [benchmark](tools/kmer-bench/README.md) has a separate manifest and lockfile. It checks results before timing ASCII scans, construction and direct packed queries on the same records.
+The [benchmarks](tools/kmer-bench/README.md) have a separate manifest and lockfile. They check results before timing. `kmers` has ASCII scans, construction and direct packed queries on the same records, and `seeds` has minimizers and syncmers.
 
 ```sh
 cargo bench --locked --manifest-path tools/kmer-bench/Cargo.toml --bench kmers
 cargo bench --locked --manifest-path tools/kmer-bench/Cargo.toml --features simd --bench kmers
+cargo bench --locked --manifest-path tools/kmer-bench/Cargo.toml --bench seeds
 ```
 
 ## Scope

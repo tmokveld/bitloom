@@ -12,6 +12,11 @@ name = "kmers"
 path = "bench.rs"
 harness = false
 
+[[bench]]
+name = "seeds"
+path = "seeds.rs"
+harness = false
+
 [features]
 simd = ["bitloom/simd"]
 
