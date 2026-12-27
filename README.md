@@ -3,7 +3,7 @@
 [![CI](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers and syncmers**, and for finding where such seeds or patterns of any length occur. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
+Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers, syncmers and samples of k-mers**, and for finding where such seeds or patterns of any length occur. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
 
 ## Rust API
 
@@ -176,6 +176,40 @@ fn main() -> Result<(), Error> {
 - **Hits:** Starts always increase, and none comes twice. A k-mer with a break is not kept.
 - **Order:** The hash is that of the minimizers, and part of the interface as well. If several s-mers have the smallest hash, it is enough that one is in the right place. So a run of one base keeps every k-mer, and with `s` below 8 clearly more are kept than the table says.
 - **Scanners:** They work like those for minimizers.
+
+### Samples
+
+A `Sample` keeps about one in `n` different keys, those with a small hash. Only the key decides, not the rest of the record. So the samples of two genomes tell what part of their k-mers they share, from a small part of the keys. This is also known as FracMinHash. It works with the keys of any scan.
+
+```rust
+use bitloom::kmer::DnaKmerScanner;
+use bitloom::sample::Sample;
+use std::collections::HashSet;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let scanner = DnaKmerScanner::new(5)?;
+    let sample = Sample::one_in(3)?; // for genomes rather one in 1000, with k = 31
+    let keys = |record: &str| {
+        let mut keys = HashSet::new();
+        scanner.scan_canonical(record, |_, key, _| {
+            if sample.keeps(key.bits()) {
+                keys.insert(key);
+            }
+        });
+        keys
+    };
+    let a = keys("ACGTGCTCAGAGACTCAGAGGA");
+    let b = keys("TCCTCTGAGTCTCTGAGCTCGT"); // the other strand, with another base
+    let shared = a.intersection(&b).count() as f64 / a.len() as f64;
+    assert_eq!(shared, 0.75); // of all keys 11 in 15
+    Ok(())
+}
+```
+
+- **Distant sequences:** Use it with a `SpacedScanner` to thin spaced seeds. A window as in minimizers also depends on the bases next to a seed, and these can differ.
+- **Gaps:** There is no limit on them. Every place of a key is kept or none is, so repeats stay as frequent as they are.
+- **Sizes:** One in 1000 is a part of one in 100. Two samples can be compared after the larger one is reduced.
+- **Choice:** The documentation of the `sample` module defines the hash. It is part of the interface, so samples can be stored. Samples of other programs use other hashes and cannot be compared with these.
 
 ## Postings
 

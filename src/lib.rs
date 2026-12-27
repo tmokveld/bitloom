@@ -1,6 +1,6 @@
 //! Pack reusable DNA records with [`dna`], scan contiguous words with
 //! [`kmer`] and gapped words with [`spaced`], or select some of the words with
-//! [`minimizer`] or [`syncmer`]. Look up where any of them occur with
+//! [`minimizer`], [`syncmer`] or [`sample`]. Look up where any of them occur with
 //! [`postings`], or find patterns of any length with [`fm`].
 //!
 //! Use [`kmer::DnaKmer`] for a single word and [`kmer::DnaKmers`] for a
@@ -23,6 +23,7 @@ pub mod kmer;
 pub mod minimizer;
 pub mod postings;
 mod records;
+pub mod sample;
 mod select;
 pub mod spaced;
 mod suffix;
