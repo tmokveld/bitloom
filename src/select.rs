@@ -18,14 +18,31 @@ mod single;
 pub(crate) use lanes::PER;
 pub(crate) use lanes::{CHUNK, MAX_W, Selector};
 
-pub(crate) type Select = fn(&mut Selector, PackedDnaView<'_>, usize, usize, usize);
+pub(crate) type Select = fn(&mut Selector, PackedDnaView<'_>, Shape, usize);
+
+/// The lengths of a scan.
+#[derive(Clone, Copy)]
+pub(crate) struct Shape {
+    /// Number of bases that are hashed together.
+    pub(crate) t: usize,
+    /// Number of bases that have a rank. That is the hash if this equals `t`, and else the
+    /// smallest hash of the parts that start at 0, `w`, `2 * w` and so on up to `k - t`,
+    /// which is a multiple of `w`.
+    pub(crate) k: usize,
+    /// Number of ranks in each window.
+    pub(crate) w: usize,
+}
+
+impl Shape {
+    /// Number of bases in each window.
+    pub(crate) fn span(self) -> usize {
+        self.k + self.w - 1
+    }
+}
 
 /// What all scanners have in common.
 pub(crate) struct Scan {
-    /// Number of bases that are hashed together.
-    pub(crate) k: usize,
-    /// Number of hashes in each window.
-    pub(crate) w: usize,
+    pub(crate) shape: Shape,
     /// Number of bases in the word of a hit.
     word: usize,
     pub(crate) selector: Selector,
@@ -36,16 +53,16 @@ pub(crate) struct Scan {
 /// Another with buffers of its own.
 impl Clone for Scan {
     fn clone(&self) -> Self {
-        Self::new(self.k, self.w, self.word)
+        Self::new(self.shape, self.word)
     }
 }
 
 impl Scan {
-    /// `k` is in `1..=32` and `w` in `1..=MAX_W`. A window has at least `word` bases.
-    pub(crate) fn new(k: usize, w: usize, word: usize) -> Self {
+    /// `t` and `k` are in `1..=32` and `w` in `1..=MAX_W`. A window has at least `word`
+    /// bases.
+    pub(crate) fn new(shape: Shape, word: usize) -> Self {
         Self {
-            k,
-            w,
+            shape,
             word,
             selector: Selector::new(),
             packed: PackedDna::default(),
@@ -61,7 +78,7 @@ impl Scan {
         select: Select,
         mut visit: impl FnMut(PackedDnaView<'_>, usize, usize, &[u16]),
     ) {
-        let span = self.k + self.w - 1;
+        let span = self.shape.span();
         let windows = (record.len() + 1).saturating_sub(span);
         // One past the last start.
         let mut next = 0usize;
@@ -83,8 +100,7 @@ impl Scan {
             select(
                 &mut self.selector,
                 bases,
-                self.k,
-                self.w,
+                self.shape,
                 next.saturating_sub(first),
             );
             for (base, starts) in self.selector.starts() {

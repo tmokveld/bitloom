@@ -3,7 +3,8 @@
 //! They take one step per base. The others take fewer but dearer ones, since each of
 //! their eight stretches reads `k + w - 1` bases before its first window.
 
-use super::lanes::{DRAW, FLIP, HIGH, LOW, MAX_W, OPEN, PER, ROOM, is_left};
+use super::Shape;
+use super::lanes::{DRAW, FLIP, HIGH, LOW, MAX_W, OPEN, PAST, PER, ROOM, is_left};
 use crate::dna::PackedDnaView;
 use crate::window::load;
 
@@ -18,13 +19,14 @@ fn digits(payload: &[u8], dp: usize, start: usize) -> u32 {
     (u64::from_be_bytes(load(payload, bit / 8)) << (bit % 8) >> 32) as u32
 }
 
-/// The bases one by one and the k-mers that they end.
+/// The bases one by one and the words that they end.
 struct Steps<'a, const STRANDS: usize, const BREAKS: bool> {
     payload: &'a [u8],
     validity: &'a [u8],
     dp: usize,
     dv: usize,
-    k: usize,
+    /// Bases of a word.
+    t: usize,
     word: u64,
     reverse: u64,
     /// The next bases, and their flags from the low bit on.
@@ -36,14 +38,14 @@ struct Steps<'a, const STRANDS: usize, const BREAKS: bool> {
 
 impl<'a, const STRANDS: usize, const BREAKS: bool> Steps<'a, STRANDS, BREAKS> {
     #[inline(always)]
-    fn new(bases: PackedDnaView<'a>, k: usize) -> Self {
+    fn new(bases: PackedDnaView<'a>, t: usize) -> Self {
         let (payload, validity, dp, dv) = bases.planes();
         Self {
             payload,
             validity,
             dp,
             dv,
-            k,
+            t,
             word: 0,
             reverse: 0,
             next: 0,
@@ -52,7 +54,7 @@ impl<'a, const STRANDS: usize, const BREAKS: bool> Steps<'a, STRANDS, BREAKS> {
         }
     }
 
-    /// Take base `i`. Returns its digit and the k-mer in halves, for two strands each
+    /// Take base `i`. Returns its digit and the word in halves, for two strands each
     /// the smaller one.
     #[inline(always)]
     fn base(&mut self, i: usize) -> (u32, [u32; 2]) {
@@ -69,10 +71,10 @@ impl<'a, const STRANDS: usize, const BREAKS: bool> Steps<'a, STRANDS, BREAKS> {
             self.run = if self.valid & 1 == 0 { 0 } else { self.run + 1 };
             self.valid >>= 1;
         }
-        self.word = (self.word << 2 | u64::from(base)) & (u64::MAX >> (64 - 2 * self.k));
+        self.word = (self.word << 2 | u64::from(base)) & (u64::MAX >> (64 - 2 * self.t));
         let mut halves = [self.word as u32, (self.word >> 32) as u32];
         if STRANDS == 2 {
-            self.reverse = self.reverse >> 2 | u64::from(3 - base) << (2 * self.k - 2);
+            self.reverse = self.reverse >> 2 | u64::from(3 - base) << (2 * self.t - 2);
             halves[0] = halves[0].min(self.reverse as u32);
             halves[1] = halves[1].min((self.reverse >> 32) as u32);
         }
@@ -80,11 +82,15 @@ impl<'a, const STRANDS: usize, const BREAKS: bool> Steps<'a, STRANDS, BREAKS> {
     }
 }
 
+#[inline(always)]
+fn hash(halves: [u32; 2]) -> u32 {
+    (((halves[0] ^ FLIP).wrapping_mul(LOW)) ^ halves[1]).wrapping_mul(HIGH)
+}
+
 /// As with lanes, a hash above a position. Breaks do not matter here, since no window
 /// with one is asked for its minimum.
 #[inline(always)]
-fn element(halves: [u32; 2], position: usize) -> u32 {
-    let hash = (((halves[0] ^ FLIP).wrapping_mul(LOW)) ^ halves[1]).wrapping_mul(HIGH);
+fn element(hash: u32, position: usize) -> u32 {
     hash & !0xffff | position as u32
 }
 
@@ -135,17 +141,18 @@ impl<'a, const N: usize> Window<'a, N> {
 /// Write the positions that the windows of `bases` select, without consecutive
 /// repetitions, and return how many. They count from one, as in the other loop.
 #[inline(never)]
-pub(super) fn kmers<const STRANDS: usize, const BREAKS: bool, const RULE: u8>(
+pub(super) fn kmers<const STRANDS: usize, const BREAKS: bool, const RULE: u8, const PARTS: bool>(
     bases: PackedDnaView<'_>,
-    k: usize,
-    w: usize,
+    shape: Shape,
     ring: &mut Ring,
     out: &mut [u16; ROOM],
 ) -> usize {
-    let span = k + w - 1;
+    let (Shape { t, k, w }, span) = (shape, shape.span());
     assert!(bases.len() < PER + span);
-    let mut steps = Steps::<STRANDS, BREAKS>::new(bases, k);
+    let mut steps = Steps::<STRANDS, BREAKS>::new(bases, t);
     let mut window = Window::<STRANDS>::new(&mut ring[..w]);
+    // The last hashes, for `PARTS`.
+    let mut recent = [0; PAST];
     // Bases of the window that are G or T, and those that leave it.
     let (mut high, mut leaves) = (0, 0);
     let (mut last, mut n) = (0, 0);
@@ -155,10 +162,19 @@ pub(super) fn kmers<const STRANDS: usize, const BREAKS: bool, const RULE: u8>(
             // The upper bit of a digit is set in G and T.
             high += base >> 1;
         }
+        let mut rank = hash(halves);
+        if PARTS {
+            recent[i % PAST] = rank;
+        }
         if i + 1 < k {
             continue;
         }
-        let leftmost = element(halves, i + 2 - k);
+        if PARTS {
+            for back in (w..=k - t).step_by(w) {
+                rank = rank.min(recent[(i - back) % PAST]);
+            }
+        }
+        let leftmost = element(rank, i + 2 - k);
         window.push([leftmost, leftmost ^ 0xffff]);
         let Some(first) = (i + 1).checked_sub(span) else {
             continue;
@@ -196,12 +212,11 @@ pub(super) fn kmers<const STRANDS: usize, const BREAKS: bool, const RULE: u8>(
 #[inline(never)]
 pub(super) fn windows<const STRANDS: usize, const BREAKS: bool, const RULE: u8>(
     bases: PackedDnaView<'_>,
-    k: usize,
-    w: usize,
+    shape: Shape,
     ring: &mut Ring,
     out: &mut [u16; ROOM],
 ) -> usize {
-    let span = k + w - 1;
+    let (Shape { k, w, .. }, span) = (shape, shape.span());
     assert!(bases.len() < PER + span);
     let mut steps = Steps::<STRANDS, BREAKS>::new(bases, k);
     // See the loop with lanes for why open takes half.
@@ -214,7 +229,7 @@ pub(super) fn windows<const STRANDS: usize, const BREAKS: bool, const RULE: u8>(
         if i + 1 < k {
             continue;
         }
-        let x = element(halves, i + 2 - k);
+        let x = element(hash(halves), i + 2 - k);
         window.push([x, 0]);
         let [least, _] = window.least();
         let last = (x ^ least) >> 16 == 0;

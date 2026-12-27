@@ -12,7 +12,7 @@
 use super::portable::{P, V, append_columns, positions, splat};
 #[cfg(feature = "simd")]
 use super::simd::{P, V, append_columns, positions, splat};
-use super::single;
+use super::{Shape, single};
 use crate::dna::PackedDnaView;
 use crate::window::load;
 
@@ -28,6 +28,9 @@ pub(crate) const CHUNK: usize = 8 * PER;
 /// Positions of a stretch, with room for a whole vector after the last.
 pub(super) const ROOM: usize = PER + 16;
 
+/// Hashes that are kept for the parts of a k-mer. It has fewer after the first one.
+pub(super) const PAST: usize = 32;
+
 /// Addresses this far apart look the same to a load at first.
 const PAGE: usize = 4096;
 
@@ -40,7 +43,9 @@ const WINDOW: usize = 2 * MAX_W + PAGE / size_of::<V>();
 ///
 /// Measured on EPYC 7763, 9V45 and 9V74, Xeon 6975P-C and 8573C, Neoverse-N2, Apple M5 and
 /// in Node. With a price that is off by two bases some short records take twice as long.
-const fn price(strands: usize, long: bool, rule: u8) -> usize {
+/// With `parts` a base gets dearer by more than a step does. That was measured on the M5 only,
+/// with 2 to 14 parts. Elsewhere the prices are those without them.
+const fn price(strands: usize, long: bool, rule: u8, parts: bool) -> usize {
     let simd = cfg!(feature = "simd");
     if cfg!(target_feature = "avx2") {
         // Without `simd`, two halves of a k-mer cost more than the one word of the other loop.
@@ -54,8 +59,10 @@ const fn price(strands: usize, long: bool, rule: u8) -> usize {
     } else if simd && cfg!(target_feature = "simd128") {
         0
     } else if simd && cfg!(target_arch = "aarch64") {
-        16
-    } else if simd || cfg!(target_arch = "aarch64") {
+        if parts { 14 } else { 16 }
+    } else if cfg!(target_arch = "aarch64") {
+        if parts { 16 } else { 24 }
+    } else if simd {
         24
     } else if cfg!(target_family = "wasm") {
         40
@@ -292,6 +299,47 @@ impl<'a, const N: usize> Window<'a, N> {
     }
 }
 
+/// The last hashes, for k-mers that are ranked by their parts.
+struct Parts {
+    recent: [V; PAST],
+    /// From one part to the next.
+    every: usize,
+    /// From the first part to the last.
+    reach: usize,
+}
+
+impl Parts {
+    #[inline(always)]
+    fn new(shape: Shape) -> Self {
+        Self {
+            recent: [V::ZERO; PAST],
+            every: shape.w,
+            reach: shape.k - shape.t,
+        }
+    }
+
+    /// Take the hash of the part that ends at base `i`.
+    #[inline(always)]
+    fn push(&mut self, i: usize, hash: V) {
+        self.recent[i % PAST] = hash;
+    }
+
+    /// Take the hash of the last part of the k-mer that ends at base `i`. Returns the
+    /// smallest of all its parts, or without `PARTS` the hash itself.
+    #[inline(always)]
+    fn rank<const PARTS: bool>(&mut self, i: usize, mut hash: V) -> V {
+        if PARTS {
+            self.push(i, hash);
+            let mut back = self.every;
+            while back <= self.reach {
+                hash = hash.min(self.recent[(i - back) % PAST]);
+                back += self.every;
+            }
+        }
+        hash
+    }
+}
+
 /// All ones where the upper halves are equal.
 #[inline(always)]
 fn same_hash(a: V, b: V) -> V {
@@ -395,10 +443,10 @@ impl<'a, const STRANDS: usize, const N: usize, const LONG: bool, const BREAKS: b
     Steps<'a, STRANDS, N, LONG, BREAKS>
 {
     #[inline(always)]
-    fn new(bases: Bases<'a>, k: usize, window: Window<'a, N>, span: usize) -> Self {
+    fn new(bases: Bases<'a>, t: usize, k: usize, window: Window<'a, N>, span: usize) -> Self {
         Self {
             bases,
-            words: Words::new(k),
+            words: Words::new(t),
             window,
             position: ONE,
             valid: V::ZERO,
@@ -447,10 +495,12 @@ impl<'a, const STRANDS: usize, const N: usize, const LONG: bool, const BREAKS: b
     }
 
     /// Take a base and add the k-mer that it ends to the window. Returns the element
-    /// of the k-mer and the minima.
+    /// of the k-mer and the minima. `rank` turns the hash of the last bases into that of
+    /// the k-mer.
+    // In two functions, compilers missed vectors for one strand with breaks without `simd`.
     #[inline(always)]
-    fn kmer(&mut self, bases: &mut V) -> (V, [V; N]) {
-        let hash = self.base(bases);
+    fn kmer(&mut self, bases: &mut V, rank: impl FnOnce(V) -> V) -> (V, [V; N]) {
+        let hash = rank(self.base(bases));
         let mut x = POSITION.bitselect(self.position, hash);
         self.position += ONE;
         if BREAKS {
@@ -541,23 +591,33 @@ impl Selector {
     /// the start that was selected before them, or zero. That does not count again.
     // Not generic, so that these are compiled once and not for every caller.
     #[inline(never)]
-    pub(crate) fn forward(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, next: usize) {
-        if k > 16 {
-            self.select::<1, true, LEFTMOST>(bases, k, w, next);
-        } else {
-            self.select::<1, false, LEFTMOST>(bases, k, w, next);
+    pub(crate) fn forward(&mut self, bases: PackedDnaView<'_>, shape: Shape, next: usize) {
+        match (shape.t < shape.k, shape.t > 16) {
+            (false, true) => self.select::<1, true, LEFTMOST, false>(bases, shape, next),
+            (false, false) => self.select::<1, false, LEFTMOST, false>(bases, shape, next),
+            (true, true) => self.select::<1, true, LEFTMOST, true>(bases, shape, next),
+            (true, false) => self.select::<1, false, LEFTMOST, true>(bases, shape, next),
         }
     }
 
     /// The same for canonical k-mers.
     #[inline(never)]
-    pub(crate) fn canonical(&mut self, bases: PackedDnaView<'_>, k: usize, w: usize, next: usize) {
+    pub(crate) fn canonical(&mut self, bases: PackedDnaView<'_>, shape: Shape, next: usize) {
+        if shape.t < shape.k {
+            self.pairs::<true>(bases, shape, next);
+        } else {
+            self.pairs::<false>(bases, shape, next);
+        }
+    }
+
+    #[inline(always)]
+    fn pairs<const PARTS: bool>(&mut self, bases: PackedDnaView<'_>, shape: Shape, next: usize) {
         // Draws take time to find, so windows without them have a loop of their own.
-        match (k > 16, (k + w) % 2 == 1) {
-            (true, true) => self.select::<2, true, DRAW>(bases, k, w, next),
-            (true, false) => self.select::<2, true, MAJORITY>(bases, k, w, next),
-            (false, true) => self.select::<2, false, DRAW>(bases, k, w, next),
-            (false, false) => self.select::<2, false, MAJORITY>(bases, k, w, next),
+        match (shape.t > 16, shape.span().is_multiple_of(2)) {
+            (true, true) => self.select::<2, true, DRAW, PARTS>(bases, shape, next),
+            (true, false) => self.select::<2, true, MAJORITY, PARTS>(bases, shape, next),
+            (false, true) => self.select::<2, false, DRAW, PARTS>(bases, shape, next),
+            (false, false) => self.select::<2, false, MAJORITY, PARTS>(bases, shape, next),
         }
     }
 
@@ -566,14 +626,13 @@ impl Selector {
     pub(crate) fn closed<const STRANDS: usize>(
         &mut self,
         bases: PackedDnaView<'_>,
-        k: usize,
-        w: usize,
+        shape: Shape,
         next: usize,
     ) {
-        if k > 16 {
-            self.select::<STRANDS, true, CLOSED>(bases, k, w, next);
+        if shape.t > 16 {
+            self.select::<STRANDS, true, CLOSED, false>(bases, shape, next);
         } else {
-            self.select::<STRANDS, false, CLOSED>(bases, k, w, next);
+            self.select::<STRANDS, false, CLOSED, false>(bases, shape, next);
         }
     }
 
@@ -583,14 +642,13 @@ impl Selector {
     pub(crate) fn open<const STRANDS: usize>(
         &mut self,
         bases: PackedDnaView<'_>,
-        k: usize,
-        w: usize,
+        shape: Shape,
         next: usize,
     ) {
-        if k > 16 {
-            self.select::<STRANDS, true, OPEN>(bases, k, w, next);
+        if shape.t > 16 {
+            self.select::<STRANDS, true, OPEN, false>(bases, shape, next);
         } else {
-            self.select::<STRANDS, false, OPEN>(bases, k, w, next);
+            self.select::<STRANDS, false, OPEN, false>(bases, shape, next);
         }
     }
 
@@ -604,30 +662,35 @@ impl Selector {
     }
 
     #[inline(always)]
-    fn select<const STRANDS: usize, const LONG: bool, const RULE: u8>(
+    fn select<const STRANDS: usize, const LONG: bool, const RULE: u8, const PARTS: bool>(
         &mut self,
         bases: PackedDnaView<'_>,
-        k: usize,
-        w: usize,
+        shape: Shape,
         mut next: usize,
     ) {
         let unbroken = bases.is_unbroken();
-        let windows = bases.len() + 2 - k - w;
+        let windows = bases.len() + 1 - shape.span();
         // The lanes do 16 rows at a time, which matters for short records. Only the prices for
         // `WIDE` were measured with that.
         let mut rows = windows.div_ceil(8);
         if WIDE {
             rows = rows.next_multiple_of(16);
         }
-        let steps = rows + k + w - 2;
-        let price = self.price.unwrap_or(const { price(STRANDS, LONG, RULE) });
+        let steps = rows + shape.span() - 1;
+        let price = self
+            .price
+            .unwrap_or(const { price(STRANDS, LONG, RULE, PARTS) });
         if windows <= PER && price * steps > 8 * bases.len() {
             let (ring, kept) = (&mut *self.ring, &mut self.kept[0]);
             let to = match (is_whole(RULE), unbroken) {
-                (false, true) => single::kmers::<STRANDS, false, RULE>(bases, k, w, ring, kept),
-                (false, false) => single::kmers::<STRANDS, true, RULE>(bases, k, w, ring, kept),
-                (true, true) => single::windows::<STRANDS, false, RULE>(bases, k, w, ring, kept),
-                (true, false) => single::windows::<STRANDS, true, RULE>(bases, k, w, ring, kept),
+                (false, true) => {
+                    single::kmers::<STRANDS, false, RULE, PARTS>(bases, shape, ring, kept)
+                }
+                (false, false) => {
+                    single::kmers::<STRANDS, true, RULE, PARTS>(bases, shape, ring, kept)
+                }
+                (true, true) => single::windows::<STRANDS, false, RULE>(bases, shape, ring, kept),
+                (true, false) => single::windows::<STRANDS, true, RULE>(bases, shape, ring, kept),
             };
             self.stretches = [Stretch::default(); 8];
             self.stretches[0].to = to;
@@ -636,10 +699,14 @@ impl Selector {
             let here = 0u8;
             let address = &raw const here as usize;
             match (is_whole(RULE), unbroken) {
-                (false, true) => self.kmers::<STRANDS, LONG, false, RULE>(bases, k, w, address),
-                (false, false) => self.kmers::<STRANDS, LONG, true, RULE>(bases, k, w, address),
-                (true, true) => self.windows::<STRANDS, LONG, false, RULE>(bases, k, w, address),
-                (true, false) => self.windows::<STRANDS, LONG, true, RULE>(bases, k, w, address),
+                (false, true) => {
+                    self.kmers::<STRANDS, LONG, false, RULE, PARTS>(bases, shape, address)
+                }
+                (false, false) => {
+                    self.kmers::<STRANDS, LONG, true, RULE, PARTS>(bases, shape, address)
+                }
+                (true, true) => self.windows::<STRANDS, LONG, false, RULE>(bases, shape, address),
+                (true, false) => self.windows::<STRANDS, LONG, true, RULE>(bases, shape, address),
             }
         }
         // A stretch has no repetitions, but can start with what another has.
@@ -661,35 +728,45 @@ impl Selector {
 
     /// Keep the k-mers that windows select, without consecutive repetitions.
     #[inline(never)]
-    fn kmers<const STRANDS: usize, const LONG: bool, const BREAKS: bool, const RULE: u8>(
+    fn kmers<
+        const STRANDS: usize,
+        const LONG: bool,
+        const BREAKS: bool,
+        const RULE: u8,
+        const PARTS: bool,
+    >(
         &mut self,
         view: PackedDnaView<'_>,
-        k: usize,
-        w: usize,
+        shape: Shape,
         address: usize,
     ) {
-        let span = k + w - 1;
+        let (Shape { t, k, w }, span) = (shape, shape.span());
         let windows = view.len() + 1 - span;
         assert!((1..=CHUNK).contains(&windows) && w <= MAX_W);
         let (per, start) = cut(windows);
         let mut short = [[0; 8]; 2];
         let bases = Bases::new(view, start, &mut short);
         let window = Window::new(&mut self.window, address, w);
-        let mut steps = Steps::<STRANDS, STRANDS, LONG, BREAKS>::new(bases, k, window, span);
+        let mut steps = Steps::<STRANDS, STRANDS, LONG, BREAKS>::new(bases, t, k, window, span);
+
+        let mut parts = Parts::new(shape);
 
         // Everything before the first complete window. Without `simd` in one loop, because
         // compilers can miss vectors in two. With it, two make the main loop better on SSE2.
-        let first = if cfg!(feature = "simd") { k - 1 } else { 0 };
+        let first = if cfg!(feature = "simd") { t - 1 } else { 0 };
         steps.skip(first);
         let mut next = V::ZERO;
-        for t in first..span - 1 {
-            if (t - first) % 16 == 0 {
-                next = steps.load(t);
+        for i in first..span - 1 {
+            if (i - first) % 16 == 0 {
+                next = steps.load(i);
             }
-            if t + 1 < k {
-                steps.base(&mut next);
+            if i + 1 < k {
+                let hash = steps.base(&mut next);
+                if PARTS {
+                    parts.push(i, hash);
+                }
             } else {
-                steps.kmer(&mut next);
+                steps.kmer(&mut next, |hash| parts.rank::<PARTS>(i, hash));
             }
         }
 
@@ -711,7 +788,8 @@ impl Selector {
                 // The same and the chosen ones for `WIDE`.
                 let [mut lefts, mut leads, mut choices] = [[V::ZERO; 8]; 3];
                 for i in 0..8 {
-                    let (_, least) = steps.kmer(&mut next);
+                    let end = span - 1 + done + i;
+                    let (_, least) = steps.kmer(&mut next, |hash| parts.rank::<PARTS>(end, hash));
                     let mut chosen = least[0];
                     if STRANDS == 2 {
                         let leftmost: V = V::ZERO - (steps.lead >> 31);
@@ -788,18 +866,17 @@ impl Selector {
     fn windows<const STRANDS: usize, const LONG: bool, const BREAKS: bool, const RULE: u8>(
         &mut self,
         view: PackedDnaView<'_>,
-        k: usize,
-        w: usize,
+        shape: Shape,
         address: usize,
     ) {
-        let span = k + w - 1;
+        let (Shape { k, w, .. }, span) = (shape, shape.span());
         let windows = view.len() + 1 - span;
         assert!((1..=CHUNK).contains(&windows) && w <= 32);
         let (per, starts) = cut(windows);
         let mut short = [[0; 8]; 2];
         let bases = Bases::new(view, starts, &mut short);
         let window = Window::new(&mut self.window, address, w);
-        let mut steps = Steps::<STRANDS, 1, LONG, BREAKS>::new(bases, k, window, span);
+        let mut steps = Steps::<STRANDS, 1, LONG, BREAKS>::new(bases, k, k, window, span);
         // The last elements. A window needs its middle one for open and can need its first
         // for closed.
         let mut recent = [V::ZERO; 32];
@@ -818,7 +895,7 @@ impl Selector {
             if (t - first) % 16 == 0 {
                 next = steps.load(t);
             }
-            let (x, _) = steps.kmer(&mut next);
+            let (x, _) = steps.kmer(&mut next, |hash| hash);
             recent[t % 32] = x;
         }
 
@@ -829,7 +906,7 @@ impl Selector {
             for _ in 0..2 {
                 let mut out = [P::ZERO; 8];
                 for (i, out) in out.iter_mut().enumerate() {
-                    let (x, [least]) = steps.kmer(&mut next);
+                    let (x, [least]) = steps.kmer(&mut next, |hash| hash);
                     let t = span - 1 + done + i;
                     let hit = if RULE == OPEN || FIRST_HASH {
                         // Compilers can miss vectors if the element is stored first.

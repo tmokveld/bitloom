@@ -28,11 +28,46 @@
 //! that is longer than a window, with a unit of up to `w` bases, at least one k-mer
 //! per unit is selected. In a run of one base every window selects another k-mer.
 //!
+//! # Fewer k-mers
+//!
+//! With `modulo` instead of `new`, scanners select fewer k-mers from the same windows,
+//! if `k` is at least `w + 5`. All else on this page stays the same, so two records that
+//! share `k + w - 1` bases still select a common k-mer.
+//!
+//! ```
+//! use bitloom::minimizer::MinimizerScanner;
+//! let read = b"GATTACACATTAGCCGTATCGGATCCTTGACAGTACGGTTAACCGATCGTAGCTAGGCTTAACGGCAT";
+//! let mut starts = Vec::new();
+//! MinimizerScanner::new(31, 11)?.positions(read, &mut starts);
+//! assert_eq!(starts, [0, 3, 12, 13, 17, 19, 21, 24, 29]);
+//! starts.clear();
+//! MinimizerScanner::modulo(31, 11)?.positions(read, &mut starts);
+//! assert_eq!(starts, [6, 17, 23, 31, 32]);
+//! # Ok::<(), bitloom::minimizer::Error>(())
+//! ```
+//!
+//! These are the mod-minimizers of [Groot Koerkamp and Pibiri][paper]. A k-mer is not
+//! ranked by its own hash but by the smallest one of its parts. The parts have `t` bases
+//! and start at 0, `w`, `2 * w` and so on up to `k - t`, with
+//!
+//! ```text
+//! t = 5 + (k - 5) modulo w    or t = k if k is below 5
+//! ```
+//!
+//! On random DNA about `m + 2` in every `(m + 1) * w + 1` k-mers are selected if there are
+//! `m + 1` parts. With `k` below `w + 5` there is one, the whole k-mer, and the hits are
+//! those of `new`. The smaller `w` is, the more parts there are and the longer a scan
+//! takes.
+//!
+//! A larger `w` selects fewer k-mers too, with any `k`, but promises less.
+//!
+//! [paper]: https://doi.org/10.4230/LIPIcs.WABI.2024.11
+//!
 //! # Order
 //!
-//! The hash takes the code of a k-mer in the native format,
+//! The hash takes the code of a k-mer, or of one of its parts, in the native format,
 //! [`AcgtMsb`](crate::format::AcgtMsb), in two halves of 32 bits. For canonical
-//! k-mers each half is the smaller one of the k-mer and its reverse complement.
+//! k-mers each half is the smaller one of these bases and their reverse complement.
 //!
 //! ```text
 //! hash = (((low ^ 0x5bd1e995) * 0x9e3779b1) ^ high) * 0x85ebca77    modulo 2^32
@@ -41,15 +76,15 @@
 //! Only its upper 16 bits count, so different k-mers can have equal ranks. The
 //! scanners document how they settle ties. All of this is part of the interface,
 //! since another order selects other k-mers. The two scanners do not select the same
-//! k-mers. Use one of them, with the same `k` and `w`, for everything that is
-//! compared.
+//! k-mers, and neither do `new` and `modulo`. Use one of them, with the same `k` and `w`,
+//! for everything that is compared.
 //!
 //! The halves of a canonical k-mer can come from different strands. To compute its
 //! hash from a key takes the reverse complement of the key as well.
 
 use crate::dna::Record;
 use crate::kmer::{DnaKmer, Strand};
-use crate::select::{MAX_W, Scan, Selector};
+use crate::select::{MAX_W, Scan, Selector, Shape};
 use core::fmt;
 
 #[cfg(test)]
@@ -77,15 +112,35 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-fn checked(k: usize, w: usize) -> Result<Scan, Error> {
+/// Prepare to rank k-mers by the hash of `part(k, w)` bases at a time.
+fn checked(k: usize, w: usize, part: fn(usize, usize) -> usize) -> Result<Scan, Error> {
     if !(1..=DnaKmer::MAX_K).contains(&k) {
         return Err(Error::InvalidLength { k });
     }
     if !(1..=MAX_W).contains(&w) {
         return Err(Error::InvalidWindow { w });
     }
-    Ok(Scan::new(k, w, k))
+    let t = part(k, w);
+    Ok(Scan::new(Shape { t, k, w }, k))
 }
+
+/// All of them.
+fn whole(k: usize, _: usize) -> usize {
+    k
+}
+
+/// The fewest from [`LEAST`] on that make up `k` with a multiple of `w`.
+fn modulo(k: usize, w: usize) -> usize {
+    // A window of one k-mer selects it whatever its rank, and this one is faster.
+    if k < LEAST || w == 1 {
+        k
+    } else {
+        LEAST + (k - LEAST) % w
+    }
+}
+
+/// Fewest bases to hash. Fewer are often equal within a window, above all in real DNA.
+const LEAST: usize = 5;
 
 macro_rules! common {
     ($name:ident, $select:expr) => {
@@ -99,8 +154,9 @@ macro_rules! common {
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_struct(stringify!($name))
-                    .field("k", &self.0.k)
-                    .field("w", &self.0.w)
+                    .field("k", &self.k())
+                    .field("w", &self.w())
+                    .field("t", &self.0.shape.t)
                     .finish_non_exhaustive()
             }
         }
@@ -108,12 +164,12 @@ macro_rules! common {
         impl $name {
             /// Number of bases in each k-mer.
             pub fn k(&self) -> usize {
-                self.0.k
+                self.0.shape.k
             }
 
             /// Number of k-mers in each window.
             pub fn w(&self) -> usize {
-                self.0.w
+                self.0.shape.w
             }
 
             /// Append the start of every hit to `out`. This is faster than
@@ -148,7 +204,16 @@ impl MinimizerScanner {
     /// Returns [`Error::InvalidLength`] if `k` is outside `1..=32` and
     /// [`Error::InvalidWindow`] if `w` is outside `1..=256`.
     pub fn new(k: usize, w: usize) -> Result<Self, Error> {
-        checked(k, w).map(Self)
+        checked(k, w, whole).map(Self)
+    }
+
+    /// Prepare to select from the same windows as [`new`](Self::new), but fewer k-mers if
+    /// `k` is at least `w + 5`. See [the module](self#fewer-k-mers).
+    ///
+    /// # Errors
+    /// Returns the errors of [`new`](Self::new).
+    pub fn modulo(k: usize, w: usize) -> Result<Self, Error> {
+        checked(k, w, modulo).map(Self)
     }
 
     /// Visit `(start, word)` of every hit.
@@ -216,7 +281,16 @@ impl CanonicalMinimizerScanner {
     /// Returns [`Error::InvalidLength`] if `k` is outside `1..=32` and
     /// [`Error::InvalidWindow`] if `w` is outside `1..=256`.
     pub fn new(k: usize, w: usize) -> Result<Self, Error> {
-        checked(k, w).map(Self)
+        checked(k, w, whole).map(Self)
+    }
+
+    /// Prepare to select from the same windows as [`new`](Self::new), but fewer k-mers if
+    /// `k` is at least `w + 5`. See [the module](self#fewer-k-mers).
+    ///
+    /// # Errors
+    /// Returns the errors of [`new`](Self::new).
+    pub fn modulo(k: usize, w: usize) -> Result<Self, Error> {
+        checked(k, w, modulo).map(Self)
     }
 
     /// Visit `(start, key, strand)` of every hit, where key and strand are those of

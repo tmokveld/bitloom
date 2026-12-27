@@ -139,7 +139,8 @@ fn main() -> Result<(), Error> {
 ```
 
 - **Hits:** A k-mer that several windows in a row select is one hit. A window with a break selects nothing, and neither does a record with fewer than `k + w - 1` bases.
-- **Order:** The documentation of the `minimizer` module defines the hash and how ties are settled. Both are part of the interface, so selected k-mers can be stored. The two scanners select different k-mers: use one of them, with the same `k` and `w`, for everything you compare.
+- **Fewer k-mers:** `modulo(k, w)` instead of `new(k, w)` selects fewer from the same windows if `k` is at least `w + 5`, with the same promise. On random DNA it keeps about 12% instead of 17% with `k` of 31 and `w` of 11. These are known as mod-minimizers.
+- **Order:** The documentation of the `minimizer` module defines the hash and how ties are settled. Both are part of the interface, so selected k-mers can be stored. The two scanners select different k-mers, and so do `new` and `modulo`: use one of them, with the same `k` and `w`, for everything you compare.
 - **Repeats:** Every window decides by itself, also between equal k-mers. In a tandem repeat that is longer than a window, with a unit of up to `w` bases, at least one k-mer per unit is selected. In a run of one base every window selects another k-mer.
 - **Canonical k-mers:** Starts can go back and the same start can come again, which is rare outside of repeats. An odd `k + w - 1` is slightly faster than an even one.
 - **Scanners:** They reuse buffers and take `&mut self`. Give each thread a clone. If you need only the starts, `positions` is faster than `scan`.
@@ -210,6 +211,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Gaps:** There is no limit on them. Every place of a key is kept or none is, so repeats stay as frequent as they are.
 - **Sizes:** One in 1000 is a part of one in 100. Two samples can be compared after the larger one is reduced.
 - **Choice:** The documentation of the `sample` module defines the hash. It is part of the interface, so samples can be stored. Samples of other programs use other hashes and cannot be compared with these.
+
+### Which seeds to use
+
+| For | Seeds |
+| --- | --- |
+| Reads of the same species | Minimizers |
+| The same with less memory | Minimizers with `modulo` if `k` is at least `w + 5`, or with a larger `w` |
+| Seeds that do not depend on the bases next to them, without large gaps | Closed syncmers |
+| What two genomes or samples have in common | K-mers with a `Sample` |
+| Distant sequences with few insertions and deletions | Spaced seeds, all or with a `Sample` |
 
 ## Postings
 

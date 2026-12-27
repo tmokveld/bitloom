@@ -54,7 +54,7 @@
 
 use crate::dna::Record;
 use crate::kmer::{DnaKmer, Strand};
-use crate::select::{Scan, Select, Selector};
+use crate::select::{Scan, Select, Selector, Shape};
 use core::fmt;
 
 #[cfg(test)]
@@ -109,7 +109,12 @@ impl Syncmers {
             return Err(Error::NoMiddle { k, s });
         }
         // A window of s-mers is a k-mer.
-        let scan = Scan::new(s, k - s + 1, k);
+        let shape = Shape {
+            t: s,
+            k: s,
+            w: k - s + 1,
+        };
+        let scan = Scan::new(shape, k);
         Ok(Self { scan, open })
     }
 
@@ -155,12 +160,12 @@ macro_rules! common {
 
             /// Number of bases in each k-mer.
             pub fn k(&self) -> usize {
-                self.0.scan.k + self.0.scan.w - 1
+                self.0.scan.shape.span()
             }
 
             /// Number of bases in each s-mer.
             pub fn s(&self) -> usize {
-                self.0.scan.k
+                self.0.scan.shape.t
             }
 
             /// Append the start of every hit to `out`. This is faster than
