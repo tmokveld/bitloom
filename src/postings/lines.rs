@@ -308,23 +308,26 @@ impl Plan {
         Self { bits, homes, rest }
     }
 
-    /// `keys` is the number of different ones in `seeds`. Three in five slots are used.
-    /// With more, more lines spill, and a search for a missing key often reads two.
-    pub(super) fn for_keys<L: Line>(keys: u64, seeds: &Sorted, bits: u32) -> (Self, Extent) {
-        let homes = (keys * 5).div_ceil(3 * L::SLOTS as u64).max(1);
-        let plan = Self::new(bits, homes);
+    /// For `keys` different codes. Three in five slots are used. With more, more lines spill,
+    /// and a search for a missing key often reads two.
+    pub(super) fn for_keys<L: Line>(keys: u64, bits: u32) -> Self {
+        Self::new(bits, (keys * 5).div_ceil(3 * L::SLOTS as u64).max(1))
+    }
+
+    /// The space that the codes of `seeds` take, as many as the plan is for.
+    pub(super) fn extent<L: Line>(&self, seeds: &Sorted) -> Extent {
         let mut extent = Extent {
-            lines: homes as usize,
+            lines: self.homes as usize,
             away: 0,
         };
         let mut next = 0;
-        seeds.for_each_key(|seeds| {
-            let home = plan.home(seeds[0].0);
-            let line = plan.slot::<L>(&mut next, home) / L::SLOTS;
+        seeds.for_each_code(|code| {
+            let home = self.home(code);
+            let line = self.slot::<L>(&mut next, home) / L::SLOTS;
             extent.lines = extent.lines.max(line + 1);
             extent.away = extent.away.max(line - home);
         });
-        (plan, extent)
+        extent
     }
 
     /// Whether `Narrow` has enough bits for the parts of all codes, if they are at most

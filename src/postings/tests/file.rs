@@ -66,12 +66,12 @@ fn small(wide: bool) -> Postings {
     };
     let postings = add().finish().unwrap();
     assert!(is_narrow(&postings));
-    let seeds = add().seeds.sort(2 * k as u32);
     let mut keys = 0;
-    seeds.for_each_key(|_| keys += 1);
-    let (plan, extent) = Plan::for_keys::<Wide>(keys, &seeds, 2 * k as u32);
+    let seeds = add().seeds.sort(|_| keys += 1);
+    let plan = Plan::for_keys::<Wide>(keys, 2 * k as u32);
+    let extent = plan.extent::<Wide>(&seeds);
     let mut lists = Vec::new();
-    let lines = Lines::Wide(fill(&plan, &extent, &seeds, &mut lists));
+    let lines = Lines::Wide(fill(&plan, &extent, seeds, &mut lists));
     let wider = Postings {
         plan,
         lines,
@@ -432,7 +432,8 @@ fn lists_with_less_than_two_seeds() {
         let postings = builder.finish().unwrap();
         let mut builder = PostingsBuilder::new(4).unwrap();
         builder.add(0, 0, 7, Strand::Forward);
-        let (plan, extent) = Plan::for_keys::<Narrow>(1, &builder.seeds.sort(8), 8);
+        let plan = Plan::for_keys::<Narrow>(1, 8);
+        let extent = plan.extent::<Narrow>(&builder.seeds.sort(|_| ()));
         let mut writer = plan.writer::<Narrow>(&extent);
         writer.put(scramble(7, 8), Value::list(0));
         let mut lists = vec![count];

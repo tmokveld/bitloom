@@ -62,8 +62,11 @@
 //! Every key has a place in a line of 64 bytes, next to its seed if it has only one. So
 //! most lookups read one line. Each distinct key takes about 13 bytes, or 21 if `k` is large
 //! for the number of keys. A key with several seeds takes 8 bytes more for each of them,
-//! and 8 for their number. Until `finish` returns, each seed also takes 16 bytes in the
-//! builder.
+//! and 8 for their number.
+//!
+//! In a builder with more than 262,144 seeds, each takes up to 12 bytes, in a smaller one 16.
+//! `finish` frees them while it fills the postings. So building needs less than the sum of
+//! both, if the system takes the memory back at once.
 //!
 //! [`lookup_all`](Postings::lookup_all) is faster than single lookups in postings that do
 //! not fit the caches of the processor, because it waits for many lines at the same time.
@@ -180,7 +183,7 @@ impl PostingsBuilder {
         }
         Ok(Self {
             bits: 2 * k as u32,
-            seeds: Seeds::default(),
+            seeds: Seeds::new(2 * k as u32),
             records: RecordsBuilder::default(),
         })
     }
@@ -209,10 +212,9 @@ impl PostingsBuilder {
     pub fn finish(self) -> Result<Postings, Error> {
         let bits = self.bits;
         let records = self.records.finish().ok_or(Error::TooLarge)?;
-        let len = self.seeds.len();
-        let seeds = self.seeds.sort(bits);
-        let (mut keys, mut words) = (0, 0);
-        seeds.for_each_key(|seeds| {
+        let (mut len, mut keys, mut words) = (0, 0, 0);
+        let seeds = self.seeds.sort(|seeds| {
+            len += seeds.len();
             keys += 1;
             words += list_words(seeds);
         });
@@ -221,12 +223,20 @@ impl PostingsBuilder {
             return Err(Error::TooLarge);
         }
         let mut lists = Vec::with_capacity(words as usize);
-        let (mut plan, mut extent) = Plan::for_keys::<Narrow>(keys, &seeds, bits);
-        let lines = if plan.fits_narrow(extent.away) {
-            Lines::Narrow(fill(&plan, &extent, &seeds, &mut lists))
+        let narrow = Plan::for_keys::<Narrow>(keys, bits);
+        // Long codes do not fit even in their homes, so the seeds need not be visited for it.
+        let extent = narrow
+            .fits_narrow(0)
+            .then(|| narrow.extent::<Narrow>(&seeds))
+            .filter(|extent| narrow.fits_narrow(extent.away));
+        let (plan, lines) = if let Some(extent) = extent {
+            let lines = fill(&narrow, &extent, seeds, &mut lists);
+            (narrow, Lines::Narrow(lines))
         } else {
-            (plan, extent) = Plan::for_keys::<Wide>(keys, &seeds, bits);
-            Lines::Wide(fill(&plan, &extent, &seeds, &mut lists))
+            let wide = Plan::for_keys::<Wide>(keys, bits);
+            let extent = wide.extent::<Wide>(&seeds);
+            let lines = fill(&wide, &extent, seeds, &mut lists);
+            (wide, Lines::Wide(lines))
         };
         Ok(Postings {
             plan,
@@ -247,10 +257,11 @@ fn list_words(seeds: &[Seed]) -> u64 {
     }
 }
 
-/// Fill the lines and lists. Files are refused if their lists are not in this order.
-fn fill<L: Line>(plan: &Plan, extent: &Extent, seeds: &Sorted, lists: &mut Vec<u64>) -> Vec<L> {
+/// Fill the lines and lists, and free the seeds on the way. Files are refused if their lists
+/// are not in this order.
+fn fill<L: Line>(plan: &Plan, extent: &Extent, seeds: Sorted, lists: &mut Vec<u64>) -> Vec<L> {
     let mut writer = plan.writer(extent);
-    seeds.for_each_key(|seeds| {
+    seeds.into_each_key(|seeds| {
         let value = if let [(_, seed)] = seeds {
             Value::single(*seed)
         } else {

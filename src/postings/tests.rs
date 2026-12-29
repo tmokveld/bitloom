@@ -4,7 +4,7 @@
 //! choose the line of a key.
 
 use super::lines::{Line, Narrow, Wide, home};
-use super::seeds::{CHUNK, PART};
+use super::seeds::CHUNK;
 use super::{Error, FEW, Hit, Lines, MANY, Postings, PostingsBuilder, low, scramble};
 use crate::hash::mix64;
 use crate::kmer::{DnaKmer, Strand};
@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 mod file;
 mod fixed;
+mod sorting;
 
 const STRANDS: [Strand; 3] = [Strand::Forward, Strand::Reverse, Strand::Tie];
 
@@ -138,9 +139,14 @@ fn every_length() {
 
 #[test]
 fn many_seeds() {
-    // Several chunks and parts. Every key of 7 bases occurs, most of them often.
+    // Around the number that is packed. Every key of 7 bases occurs, most of them often.
     let mut rng = Rng(5);
-    for (k, count) in [(7, CHUNK + 1), (21, CHUNK + 2 * PART), (32, 3 * PART)] {
+    for (k, count) in [
+        (7, CHUNK + 1),
+        (21, CHUNK),
+        (31, 2 * CHUNK + 1),
+        (32, 1_000),
+    ] {
         let max = low(2 * k as u32);
         let seed = |i| {
             (
