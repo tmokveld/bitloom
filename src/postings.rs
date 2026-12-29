@@ -53,9 +53,9 @@
 //!
 //! A canonical scan gives the strand of every seed, and the hit returns it. If the seed
 //! that is looked up has the same strand as the hit, the two sequences run in the same
-//! direction, and if it has the other one, in opposite directions. A
-//! [`Palindrome`](Strand::Palindrome) fits both. Pass [`Strand::Forward`] for scans of
-//! one strand.
+//! direction, and if it has the other one, in opposite directions. If either
+//! is a [`Tie`](Strand::Tie), both directions fit. Pass [`Strand::Forward`]
+//! for scans of one strand.
 //!
 //! # Memory and speed
 //!
@@ -150,14 +150,9 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-// `add` stores a strand as its number, and files contain it. A new order of the variants
+// `add` stores a strand as its number, and files contain it. A change to these numbers
 // needs a new version of the format, as a change to `scramble` does.
-const STRANDS: [Strand; 4] = [
-    Strand::Forward,
-    Strand::Reverse,
-    Strand::Palindrome,
-    Strand::Palindrome,
-];
+const STRANDS: [Strand; 4] = [Strand::Forward, Strand::Reverse, Strand::Tie, Strand::Tie];
 
 /// Collects seeds for [`Postings`].
 pub struct PostingsBuilder {

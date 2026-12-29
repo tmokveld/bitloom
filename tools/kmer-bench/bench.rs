@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 
 use bitloom::dna::{PackedDna, PackedDnaView, Record};
-use bitloom::kmer::{
-    DnaKmer, DnaKmerScanner, DnaKmers, Strand, scan_packed, scan_packed_both, scan_packed_canonical,
-};
+use bitloom::kmer::{DnaKmer, DnaKmerScanner, DnaKmers, Strand};
 use bitloom::spaced::{SpacedScanner, StrandPolicy};
 use std::cmp::Ordering;
 use std::hint::black_box;
@@ -95,25 +93,27 @@ fn both_batch(record: &[u8], scanner: &DnaKmerScanner) -> u64 {
 
 fn packed(view: PackedDnaView<'_>, k: usize) -> u64 {
     let mut sum = 0u64;
-    scan_packed(view, k, |i, f| sum = sum.wrapping_add(i as u64 ^ f.bits())).unwrap();
+    DnaKmerScanner::new(k)
+        .unwrap()
+        .scan(view, |i, f| sum = sum.wrapping_add(i as u64 ^ f.bits()));
     sum
 }
 
 fn packed_canonical(view: PackedDnaView<'_>, k: usize) -> u64 {
     let mut sum = 0u64;
-    scan_packed_canonical(view, k, |i, key, strand| {
-        sum = sum.wrapping_add(i as u64 ^ key.bits() ^ strand as u64)
-    })
-    .unwrap();
+    DnaKmerScanner::new(k)
+        .unwrap()
+        .scan_canonical(view, |i, key, strand| {
+            sum = sum.wrapping_add(i as u64 ^ key.bits() ^ strand as u64)
+        });
     sum
 }
 
 fn packed_both(view: PackedDnaView<'_>, k: usize) -> u64 {
     let mut sum = 0u64;
-    scan_packed_both(view, k, |i, f, r| {
+    DnaKmerScanner::new(k).unwrap().scan_both(view, |i, f, r| {
         sum = sum.wrapping_add(i as u64 ^ f.bits() ^ r.bits())
-    })
-    .unwrap();
+    });
     sum
 }
 
@@ -200,7 +200,7 @@ fn validate(record: &[u8], view: PackedDnaView<'_>, scanner: &DnaKmerScanner) ->
         {
             Ordering::Less => (word, Strand::Forward),
             Ordering::Greater => (reverse, Strand::Reverse),
-            Ordering::Equal => (word, Strand::Palindrome),
+            Ordering::Equal => (word, Strand::Tie),
         };
         assert_eq!(word.canonical(), (key, strand));
         sum = sum.wrapping_add(key.bits() ^ start as u64 ^ strand as u64);
@@ -214,19 +214,15 @@ fn validate(record: &[u8], view: PackedDnaView<'_>, scanner: &DnaKmerScanner) ->
     });
     assert_eq!(expected.next(), None);
     let mut expected = pairs.iter().copied();
-    scan_packed_both(view, k, |i, f, r| {
-        assert_eq!(expected.next(), Some((i, f, r)))
-    })
-    .unwrap();
+    scanner.scan_both(view, |i, f, r| assert_eq!(expected.next(), Some((i, f, r))));
     assert_eq!(expected.next(), None);
     let mut expected = pairs.iter().map(|&(i, f, _)| (i, f));
-    scan_packed(view, k, |i, f| assert_eq!(expected.next(), Some((i, f)))).unwrap();
+    scanner.scan(view, |i, f| assert_eq!(expected.next(), Some((i, f))));
     assert_eq!(expected.next(), None);
     let mut expected = pairs.iter().map(|&(i, f, _)| (i, f.canonical()));
-    scan_packed_canonical(view, k, |i, key, s| {
+    scanner.scan_canonical(view, |i, key, s| {
         assert_eq!(expected.next(), Some((i, (key, s))))
-    })
-    .unwrap();
+    });
     assert_eq!(expected.next(), None);
     let mut pull = DnaKmers::new(record, k).unwrap();
     let folded = pull.clone().fold(0, |n, hit| {
@@ -291,7 +287,7 @@ fn validate_masks(record: &[u8], packed: Record<'_>, scanner: &SpacedScanner) ->
             let strand = match f.cmp(&r) {
                 Ordering::Less => Strand::Forward,
                 Ordering::Greater => Strand::Reverse,
-                Ordering::Equal => Strand::Palindrome,
+                Ordering::Equal => Strand::Tie,
             };
             Some((start, i, f.min(r), strand))
         })

@@ -109,6 +109,14 @@ def main():
     # Not the lockfile, which has the version of the library.
     for file in [BENCH / "Cargo.toml", *BENCH.glob("*.rs")]:
         shutil.copy(file, sources["old"])
+    # Keep both benchmarks comparable across the scanner API change. Only
+    # adapt the calls in the copied harness, leaving the old library intact.
+    if "Strand::Palindrome" in (old / "src/kmer.rs").read_text():
+        kmers = sources["old"] / "bench.rs"
+        kmers.write_text(kmers.read_text().replace("Strand::Tie", "Strand::Palindrome"))
+        seeds = sources["old"] / "seeds.rs"
+        seeds.write_text(seeds.read_text().replace("scanner.append_positions(record, out).unwrap()",
+                                                   "scanner.positions(record, out)"))
     cases = [(features, version) for features in args.features for version in sources]
     with ThreadPoolExecutor() as pool:
         builds = {(f, v): pool.submit(build, sources[v], f, WORK / f"{v}-{f}") for f, v in cases}

@@ -153,8 +153,9 @@ impl<F: Format> SpacedScanner<F> {
     }
 
     /// Visit `(start, mask, code, strand)` with the smaller code of the two
-    /// strands. The policy decides about windows with one valid strand. For
-    /// an asymmetric mask, [`Strand::Palindrome`] only means equal codes.
+    /// strands. The policy decides about windows with one valid strand.
+    /// [`Strand::Tie`] means both codes are equal. For example, the mask
+    /// `100` selects A from both ACT and its reverse complement AGT.
     ///
     /// ```
     /// use bitloom::{kmer::Strand, spaced::{SpacedScanner, StrandPolicy}};
@@ -163,7 +164,7 @@ impl<F: Format> SpacedScanner<F> {
     /// scanner.scan_canonical(b"NAT", StrandPolicy::Either, |pos, _, code, strand| {
     ///     hits.push((pos, code, strand));
     /// });
-    /// assert_eq!(hits, [(0, 0b11, Strand::Reverse), (1, 0, Strand::Palindrome)]);
+    /// assert_eq!(hits, [(0, 0b11, Strand::Reverse), (1, 0, Strand::Tie)]);
     /// # Ok::<(), bitloom::spaced::Error>(())
     /// ```
     #[inline]

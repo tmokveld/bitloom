@@ -16,7 +16,7 @@ fn expected<F: Format>(text: &[u8], k: usize) -> Vec<Hit> {
 fn canonical((pos, f, r): Hit) -> (usize, u64, Strand) {
     match f.cmp(&r) {
         std::cmp::Ordering::Less => (pos, f, Strand::Forward),
-        std::cmp::Ordering::Equal => (pos, f, Strand::Palindrome),
+        std::cmp::Ordering::Equal => (pos, f, Strand::Tie),
         std::cmp::Ordering::Greater => (pos, r, Strand::Reverse),
     }
 }

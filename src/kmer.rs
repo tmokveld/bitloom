@@ -3,9 +3,8 @@
 //! Only ASCII A, C, G and T in either case are bases. [`DnaKmer::encode`]
 //! rejects any other byte. [`DnaKmers`] instead skips precisely the windows
 //! containing it. Scan records separately; no headers or separators are parsed.
-//! Use [`DnaKmerScanner`] to visit a whole record at once and reuse scratch.
-//! For a [`crate::dna::PackedDnaView`], use [`scan_packed`],
-//! [`scan_packed_both`] or [`scan_packed_canonical`] directly.
+//! Use [`DnaKmerScanner`] to scan a whole ASCII record or a
+//! [`PackedDnaView`](crate::dna::PackedDnaView).
 
 use crate::format::{Format, convert, reverse_pairs};
 use core::cmp::Ordering;
@@ -13,11 +12,9 @@ use core::fmt;
 use core::iter::FusedIterator;
 
 mod codes;
-mod packed;
 mod scanner;
 pub use crate::block::Block;
 pub use codes::CodeScanner;
-pub use packed::{scan_packed, scan_packed_both, scan_packed_canonical};
 pub use scanner::DnaKmerScanner;
 
 const BASES: &[u8; 4] = b"ACGT";
@@ -58,16 +55,20 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-/// Orientation of a canonical word relative to the input. Comparisons use
-/// the codes of the scan, lexicographic in the native format.
+/// Which orientation supplied a seed. Canonical scans choose the smaller
+/// valid code in the format of the scan. Forward scans always report
+/// [`Forward`](Self::Forward).
+// The numbers are stored in postings files.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Strand {
-    /// The input is strictly smaller than its reverse complement.
-    Forward,
-    /// The reverse complement is strictly smaller than the input.
-    Reverse,
-    /// Both orientations spell the same word.
-    Palindrome,
+    /// The forward orientation supplied the key.
+    Forward = 0,
+    /// The reverse complement supplied the key.
+    Reverse = 1,
+    /// Both orientations gave the same code. For a contiguous word this
+    /// means a palindrome. For an asymmetric mask the window and the
+    /// selected word can both differ from their reverse complements.
+    Tie = 2,
 }
 
 #[inline]
@@ -90,7 +91,7 @@ pub(crate) fn choose(forward: u64, reverse: u64, tie: bool) -> (u64, Strand) {
     if !cfg!(target_arch = "aarch64") {
         // Compilers for x86-64 make better vectors of this.
         let strand = if forward == reverse {
-            Strand::Palindrome
+            Strand::Tie
         } else if forward > reverse {
             Strand::Reverse
         } else {
@@ -109,7 +110,7 @@ pub(crate) fn choose_once(forward: u64, reverse: u64, tie: bool) -> (u64, Strand
     // limited by instructions that use its flags.
     let less = forward < reverse;
     let strand = if tie && forward == reverse {
-        Strand::Palindrome
+        Strand::Tie
     } else if less {
         Strand::Forward
     } else {
@@ -287,7 +288,7 @@ impl DnaKmer {
     /// let (key, strand) = DnaKmer::encode(b"GTT")?.canonical();
     /// assert_eq!(key.to_string(), "AAC");
     /// assert_eq!(strand, Strand::Reverse);
-    /// assert_eq!(DnaKmer::encode(b"AT")?.canonical().1, Strand::Palindrome);
+    /// assert_eq!(DnaKmer::encode(b"AT")?.canonical().1, Strand::Tie);
     /// # Ok::<(), bitloom::kmer::Error>(())
     /// ```
     #[inline]

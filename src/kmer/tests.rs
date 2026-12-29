@@ -22,7 +22,7 @@ fn check_word(bases: &[u8]) {
     let (key, strand) = match upper.cmp(&reverse) {
         Ordering::Less => (&upper, Strand::Forward),
         Ordering::Greater => (&reverse, Strand::Reverse),
-        Ordering::Equal => (&upper, Strand::Palindrome),
+        Ordering::Equal => (&upper, Strand::Tie),
     };
     let (actual, orientation) = word.canonical();
     assert_eq!(orientation, strand);
@@ -95,7 +95,7 @@ fn strand_ties_and_full_width_extremes() {
         bases[k / 2..k].fill(b'C');
         check_word(&bases[..k]);
         let (_, strand) = DnaKmer::encode(&bases[..k]).unwrap().canonical();
-        assert_eq!(strand == Strand::Palindrome, k % 2 == 0);
+        assert_eq!(strand == Strand::Tie, k % 2 == 0);
     }
 }
 
@@ -139,14 +139,14 @@ fn rolling_edges_overlaps_and_adjacent_breaks() {
 #[test]
 fn rolling_resumes_after_short_circuit_and_breaks() {
     let mut scan = DnaKmers::new(b"TTA\0NacgT?", 2).unwrap();
-    let tie = scan.find(|(_, word)| word.canonical().1 == Strand::Palindrome);
+    let tie = scan.find(|(_, word)| word.canonical().1 == Strand::Tie);
     assert_eq!(tie, Some((1, DnaKmer::encode(b"TA").unwrap())));
 
     let ac = DnaKmer::encode(b"AC").unwrap();
     let cg = DnaKmer::encode(b"CG").unwrap();
     let mut rest = scan.map(|(start, word)| (start, word.canonical()));
     assert_eq!(rest.next(), Some((5, (ac, Strand::Forward))));
-    assert_eq!(rest.next(), Some((6, (cg, Strand::Palindrome))));
+    assert_eq!(rest.next(), Some((6, (cg, Strand::Tie))));
     assert_eq!(rest.next(), Some((7, (ac, Strand::Reverse))));
     assert_eq!(rest.next(), None);
 }

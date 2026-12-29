@@ -59,7 +59,8 @@
 //! Each base of a pattern takes one or two reads from memory, and so does each of up to 31
 //! steps to the place of a match. In an index that does not fit the caches of the processor,
 //! it waits for nearly all of them. [`find_all`](FmIndex::find_all),
-//! [`find_all_both`](FmIndex::find_all_both) and [`locate_all`](FmIndex::locate_all) let it
+//! [`find_all_both`](FmIndex::find_all_both), [`locate_all`](FmIndex::locate_all) and
+//! [`locate_tagged`](FmIndex::locate_tagged) let it
 //! wait for many at the same time, so they are several times as fast as single calls.
 //!
 //! ```
@@ -67,17 +68,17 @@
 //! # builder.add(0, b"ACGTNACG");
 //! # builder.add(1, b"TTACG");
 //! # let index = builder.finish()?;
-//! let reads: Vec<Vec<u8>> = vec![b"TACG".to_vec(), b"CC".to_vec(), b"CG".to_vec()];
+//! let reads = ["CG", "TACG", "CC"];
 //! let mut found = Vec::new();
-//! index.find_all(&reads, |_, matches| found.push(matches));
-//! assert_eq!(found[1].len(), 0);
-//!
-//! // Leave out patterns that occur too often.
-//! found.retain(|matches| matches.len() <= 100);
+//! // Keep the original read number when discarding frequent patterns.
+//! index.find_all(reads, |i, matches| {
+//!     if matches.len() <= 1 {
+//!         found.push((i, matches));
+//!     }
+//! });
 //! let mut places = Vec::new();
-//! index.locate_all(&found, |i, place| places.push((i, place.record, place.start)));
-//! places.sort();
-//! assert_eq!(places, [(0, 1, 1), (2, 0, 1), (2, 0, 6), (2, 1, 3)]);
+//! index.locate_tagged(&found, |i, place| places.push((i, place.record, place.start)));
+//! assert_eq!(places, [(1, 1, 1)]);
 //! # Ok::<(), bitloom::fm::Error>(())
 //! ```
 //!
@@ -466,16 +467,43 @@ impl FmIndex {
     }
 
     /// Call `visit(i, place)` for each of `matches[i]` that is left, for one `i` after the
-    /// other and in the same order as `matches[i]` itself.
+    /// other and in the same order as `matches[i]` itself. The number `i` is the
+    /// position in this slice. Use [`locate_tagged`](Self::locate_tagged) to keep
+    /// pattern numbers through filtering or reordering.
     ///
     /// # Panics
     /// Panics if some of the matches are from another index.
-    pub fn locate_all(&self, matches: &[Matches<'_>], mut visit: impl FnMut(usize, Match)) {
+    pub fn locate_all(&self, matches: &[Matches<'_>], visit: impl FnMut(usize, Match)) {
+        self.locate(matches.iter(), visit);
+    }
+
+    /// Like [`locate_all`](Self::locate_all), calling `visit(tag, place)` with
+    /// the tag supplied alongside each set of matches. Tags can repeat and can
+    /// include the strand as well as the pattern number. Only the matches left
+    /// in each iterator are visited, in slice order and then iterator order.
+    ///
+    /// # Panics
+    /// Panics before the first call if any matches are from another index.
+    pub fn locate_tagged<T: Copy>(
+        &self,
+        matches: &[(T, Matches<'_>)],
+        mut visit: impl FnMut(T, Match),
+    ) {
+        self.locate(matches.iter().map(|(_, set)| set), |i, place| {
+            visit(matches[i].0, place)
+        });
+    }
+
+    fn locate<'a>(
+        &self,
+        matches: impl Iterator<Item = &'a Matches<'a>> + Clone,
+        mut visit: impl FnMut(usize, Match),
+    ) {
         assert!(
-            matches.iter().all(|matches| ptr::eq(matches.index, self)),
+            matches.clone().all(|set| ptr::eq(set.index, self)),
             "the matches are from another index"
         );
-        let rows = matches.iter().enumerate();
+        let rows = matches.enumerate();
         let mut rows = rows.flat_map(|(i, matches)| matches.rows.clone().map(move |row| (i, row)));
         let (mut numbers, mut places) = ([0; MANY], [0; MANY]);
         loop {

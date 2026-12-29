@@ -4,6 +4,7 @@
 
 use crate::dna::{PackedDna, PackedDnaView, Record};
 use crate::kmer::DnaKmer;
+use core::fmt;
 
 mod lanes;
 #[cfg(test)]
@@ -19,6 +20,26 @@ pub(crate) use lanes::PER;
 pub(crate) use lanes::{CHUNK, MAX_W, Selector};
 
 pub(crate) type Select = fn(&mut Selector, PackedDnaView<'_>, Shape, usize);
+
+/// A record that exceeds the limit for collecting `u32` positions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordTooLong {
+    /// Number of bases in the record, including breaks.
+    pub len: usize,
+}
+
+impl fmt::Display for RecordTooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "record of {} bases exceeds the limit of {} for u32 positions",
+            self.len,
+            u32::MAX
+        )
+    }
+}
+
+impl core::error::Error for RecordTooLong {}
 
 /// The lengths of a scan.
 #[derive(Clone, Copy)]
@@ -136,12 +157,21 @@ impl Scan {
     }
 
     #[inline(never)]
-    pub(crate) fn positions(&mut self, record: Record<'_>, select: Select, out: &mut Vec<u32>) {
-        u32::try_from(record.len())
-            .expect("a record with u32 positions has at most u32::MAX bases");
+    pub(crate) fn append_positions<'out>(
+        &mut self,
+        record: Record<'_>,
+        select: Select,
+        out: &'out mut Vec<u32>,
+    ) -> Result<&'out [u32], RecordTooLong> {
+        let len = record.len();
+        if len > u32::MAX as usize {
+            return Err(RecordTooLong { len });
+        }
+        let first_new = out.len();
         self.chunks(record, select, |_, first, base, starts| {
             let base = first.wrapping_add(base) as u32;
             out.extend(starts.iter().map(|x| base.wrapping_add(u32::from(*x))));
         });
+        Ok(&out[first_new..])
     }
 }

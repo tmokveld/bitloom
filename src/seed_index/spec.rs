@@ -179,13 +179,35 @@ impl SeedSpec {
         self.sample
     }
 
-    /// Number of bases in a key. For a mask this is the weight.
+    /// Number of bases in a key. Equivalent to [`weight`](Self::weight).
     pub fn k(&self) -> usize {
+        self.weight()
+    }
+
+    /// Number of bases encoded in each key, counting only kept positions.
+    pub fn weight(&self) -> usize {
         match &self.method {
             SeedMethod::Kmers { k, .. }
             | SeedMethod::Minimizers { k, .. }
             | SeedMethod::Syncmers { k, .. } => *k,
             SeedMethod::Spaced { mask, .. } => mask.weight(),
+        }
+    }
+
+    /// Number of input positions covered by a seed, including any skipped
+    /// positions at either end of a mask. For a minimizer this is the length
+    /// of the selected k-mer, even when the selection window is wider.
+    ///
+    /// ```
+    /// use bitloom::seed_index::SeedSpec;
+    /// let spec = SeedSpec::spaced("1101")?;
+    /// assert_eq!((spec.weight(), spec.span()), (3, 4));
+    /// # Ok::<(), bitloom::spaced::Error>(())
+    /// ```
+    pub fn span(&self) -> usize {
+        match &self.method {
+            SeedMethod::Spaced { mask, .. } => mask.span(),
+            _ => self.weight(),
         }
     }
 }

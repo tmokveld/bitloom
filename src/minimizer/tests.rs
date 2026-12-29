@@ -158,9 +158,10 @@ impl Scanners {
         assert_eq!(starts, want[0], "forward, {}", context());
         // Earlier contents remain.
         let mut starts = vec![7];
-        self.0.positions(record, &mut starts);
+        let added = self.0.append_positions(record, &mut starts).unwrap();
+        assert_eq!(added, narrow(&want[0]), "forward, {}", context());
         assert_eq!(starts[0], 7);
-        assert_eq!(starts[1..], narrow(&want[0]), "forward, {}", context());
+        assert_eq!(starts.len(), 1 + want[0].len());
 
         let mut starts = Vec::new();
         self.1.scan(record, |start, key, strand| {
@@ -168,9 +169,11 @@ impl Scanners {
             starts.push(start);
         });
         assert_eq!(starts, want[1], "canonical, {}", context());
-        let mut starts = Vec::new();
-        self.1.positions(record, &mut starts);
-        assert_eq!(starts, narrow(&want[1]), "canonical, {}", context());
+        let mut starts = vec![7];
+        let added = self.1.append_positions(record, &mut starts).unwrap();
+        assert_eq!(added, narrow(&want[1]), "canonical, {}", context());
+        assert_eq!(starts[0], 7);
+        assert_eq!(starts.len(), 1 + want[1].len());
     }
 
     /// Compare ASCII and packed input with the definition.
@@ -380,7 +383,7 @@ fn both_strands_agree() {
                 let strand = match strand {
                     Strand::Forward => Strand::Reverse,
                     Strand::Reverse => Strand::Forward,
-                    Strand::Palindrome => Strand::Palindrome,
+                    Strand::Tie => Strand::Tie,
                 };
                 reverse.push((text.len() - k - start, key, strand));
             });
@@ -457,14 +460,21 @@ fn draws_at_every_depth() {
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-#[should_panic(expected = "at most u32::MAX bases")]
 fn positions_need_32_bits() {
     let len = u32::MAX as usize + 1;
     // Zero pages, which nothing reads.
     let payload = vec![0; len / 4];
     let view = PackedDnaView::from_parts((&payload, 0), None, len).unwrap();
+    let mut out = vec![7];
     let mut scanner = MinimizerScanner::new(21, 11).unwrap();
-    scanner.positions(view, &mut Vec::new());
+    let error = Err(super::RecordTooLong { len });
+    assert_eq!(scanner.append_positions(view, &mut out), error);
+    assert_eq!(out, [7]);
+    let mut syncmer = crate::syncmer::CanonicalSyncmerScanner::closed(9, 5).unwrap();
+    assert_eq!(syncmer.append_positions(view, &mut out), error);
+    assert_eq!(out, [7]);
+    assert_eq!(scanner.append_positions(b"N", &mut out).unwrap(), &[]);
+    assert_eq!(out, [7]);
 }
 
 // Selected k-mers may be stored, so they must not change from version to version.
@@ -474,10 +484,12 @@ fn order_is_fixed() {
     let mut starts = [Vec::new(), Vec::new()];
     MinimizerScanner::new(21, 11)
         .unwrap()
-        .positions(text, &mut starts[0]);
+        .append_positions(text, &mut starts[0])
+        .unwrap();
     CanonicalMinimizerScanner::new(21, 11)
         .unwrap()
-        .positions(text, &mut starts[1]);
+        .append_positions(text, &mut starts[1])
+        .unwrap();
     let forward = vec![3, 11, 22, 23, 25, 27, 33, 41];
     let canonical = vec![2, 11, 19, 25, 35, 37, 41];
     assert_eq!(starts, [forward, canonical]);
@@ -485,10 +497,12 @@ fn order_is_fixed() {
     let mut starts = [Vec::new(), Vec::new()];
     MinimizerScanner::modulo(21, 11)
         .unwrap()
-        .positions(text, &mut starts[0]);
+        .append_positions(text, &mut starts[0])
+        .unwrap();
     CanonicalMinimizerScanner::modulo(21, 11)
         .unwrap()
-        .positions(text, &mut starts[1]);
+        .append_positions(text, &mut starts[1])
+        .unwrap();
     let forward = vec![4, 12, 23, 24, 31, 40, 41];
     let canonical = vec![9, 12, 23, 28, 39, 40, 41];
     assert_eq!(starts, [forward, canonical]);
@@ -507,7 +521,8 @@ fn order_is_fixed() {
     let mut starts = Vec::new();
     CanonicalMinimizerScanner::new(15, 10)
         .unwrap()
-        .positions(&text.concat(), &mut starts);
+        .append_positions(&text.concat(), &mut starts)
+        .unwrap();
     let canonical = [
         9, 11, 13, 15, 17, 27, 33, 37, 46, 55, 57, 59, 61, 55, 64, 71, 73, 76, 80, 81, 82, 83, 93,
     ];
@@ -516,7 +531,8 @@ fn order_is_fixed() {
     let mut starts = Vec::new();
     CanonicalMinimizerScanner::modulo(15, 10)
         .unwrap()
-        .positions(&text.concat(), &mut starts);
+        .append_positions(&text.concat(), &mut starts)
+        .unwrap();
     let canonical = [
         3, 6, 7, 8, 10, 12, 14, 16, 18, 27, 28, 37, 47, 48, 58, 60, 62, 63, 65, 69, 79, 80, 81, 82,
         83, 93, 94, 95, 96,

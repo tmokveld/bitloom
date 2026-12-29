@@ -26,7 +26,7 @@ fn check(scanner: &mut DnaKmerScanner, record: &[u8], k: usize) {
             let (want, direction) = match bases.cmp(&reverse) {
                 Ordering::Less => (bits, Strand::Forward),
                 Ordering::Greater => (oracle::pack(&reverse).unwrap(), Strand::Reverse),
-                Ordering::Equal => (bits, Strand::Palindrome),
+                Ordering::Equal => (bits, Strand::Tie),
             };
             assert_eq!(
                 (pos, key.k(), key.bits(), strand),

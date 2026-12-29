@@ -459,6 +459,51 @@ fn matches_are_an_iterator() {
 }
 
 #[test]
+fn tagged_matches_keep_pattern_numbers_and_strands() {
+    let index = index_of(b"AAAC".into());
+    let mut kept = Vec::new();
+    index.find_all([b"A", b"C"], |i, matches| {
+        if matches.len() == 1 {
+            kept.push((i, matches));
+        }
+    });
+    let mut found = Vec::new();
+    index.locate_tagged(&kept, |i, place| found.push((i, place.start)));
+    assert_eq!(found, [(1, 3)]);
+
+    // Cross batch boundaries with a partially consumed set and a repeated tag.
+    let text = vec![b'A'; 2 * MANY + 1];
+    let index = index_of((&text).into());
+    let mut rest = index.find("A");
+    rest.next();
+    let sets = [
+        (("read", true), rest),
+        (("absent", false), index.find("C")),
+        (("read", false), index.find("AA")),
+        (("read", true), index.find("AAA")),
+    ];
+    let mut expected = sets
+        .iter()
+        .flat_map(|(tag, hits)| hits.clone().map(|hit| (*tag, hit)));
+    index.locate_tagged(&sets, |tag, hit| {
+        assert_eq!(expected.next(), Some((tag, hit)))
+    });
+    assert_eq!(expected.next(), None);
+    index.locate_tagged::<usize>(&[], |_, _| unreachable!());
+}
+
+#[test]
+#[should_panic(expected = "another index")]
+fn tagged_matches_must_belong_to_the_same_index() {
+    let index = index_of(b"ACGT".into());
+    let other = index.clone();
+    let sets = [(1, index.find("A")), (2, other.find("N"))];
+    index.locate_tagged(&sets, |_, _| {
+        panic!("visited before checking the whole slice")
+    });
+}
+
+#[test]
 fn walks_have_a_limit() {
     // With copies, going back from one row can lead to the row next to it for long.
     let copy = Rng(12).bases(2_000, b"ACGT");

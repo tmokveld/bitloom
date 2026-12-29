@@ -54,6 +54,7 @@
 
 use crate::dna::Record;
 use crate::kmer::{DnaKmer, Strand};
+pub use crate::select::RecordTooLong;
 use crate::select::{Scan, Select, Selector, Shape};
 use core::fmt;
 
@@ -174,15 +175,19 @@ macro_rules! common {
                 self.0.scan.shape.t
             }
 
-            /// Append the start of every hit to `out`. This is faster than
-            /// [`scan`](Self::scan) if the starts are all that is needed.
+            /// Append the starts in scan order and return just the newly written slice.
+            /// This is faster than [`scan`](Self::scan) if only the starts are needed.
             ///
-            /// # Panics
-            /// Panics before the first hit if the record has more than
-            /// [`u32::MAX`] bases.
-            pub fn positions<'a>(&mut self, record: impl Into<Record<'a>>, out: &mut Vec<u32>) {
+            /// # Errors
+            /// Returns [`RecordTooLong`] without changing `out` if the record exceeds
+            /// [`u32::MAX`] bases. [`scan`](Self::scan) uses `usize` and has no such limit.
+            pub fn append_positions<'a, 'out>(
+                &mut self,
+                record: impl Into<Record<'a>>,
+                out: &'out mut Vec<u32>,
+            ) -> Result<&'out [u32], RecordTooLong> {
                 let select = self.0.select::<$strands>();
-                self.0.scan.positions(record.into(), select, out);
+                self.0.scan.append_positions(record.into(), select, out)
             }
         }
     };

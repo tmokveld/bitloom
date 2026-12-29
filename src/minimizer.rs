@@ -37,13 +37,13 @@
 //! ```
 //! use bitloom::minimizer::MinimizerScanner;
 //! let read = b"GATTACACATTAGCCGTATCGGATCCTTGACAGTACGGTTAACCGATCGTAGCTAGGCTTAACGGCAT";
-//! let mut starts = Vec::new();
-//! MinimizerScanner::new(31, 11)?.positions(read, &mut starts);
+//! let mut out = Vec::new();
+//! let starts = MinimizerScanner::new(31, 11)?.append_positions(read, &mut out)?;
 //! assert_eq!(starts, [0, 3, 12, 13, 17, 19, 21, 24, 29]);
-//! starts.clear();
-//! MinimizerScanner::modulo(31, 11)?.positions(read, &mut starts);
+//! let starts = MinimizerScanner::modulo(31, 11)?.append_positions(read, &mut out)?;
 //! assert_eq!(starts, [6, 17, 23, 31, 32]);
-//! # Ok::<(), bitloom::minimizer::Error>(())
+//! assert_eq!(out.len(), 14);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! These are the mod-minimizers of [Groot Koerkamp and Pibiri][paper]. A k-mer is not
@@ -84,6 +84,7 @@
 
 use crate::dna::Record;
 use crate::kmer::{DnaKmer, Strand};
+pub use crate::select::RecordTooLong;
 use crate::select::{MAX_W, Scan, Selector, Shape};
 use core::fmt;
 
@@ -177,14 +178,18 @@ macro_rules! common {
                 self.0.shape.w
             }
 
-            /// Append the start of every hit to `out`. This is faster than
-            /// [`scan`](Self::scan) if the starts are all that is needed.
+            /// Append the starts in scan order and return just the newly written slice.
+            /// This is faster than [`scan`](Self::scan) if only the starts are needed.
             ///
-            /// # Panics
-            /// Panics before the first hit if the record has more than
-            /// [`u32::MAX`] bases.
-            pub fn positions<'a>(&mut self, record: impl Into<Record<'a>>, out: &mut Vec<u32>) {
-                self.0.positions(record.into(), $select, out);
+            /// # Errors
+            /// Returns [`RecordTooLong`] without changing `out` if the record exceeds
+            /// [`u32::MAX`] bases. [`scan`](Self::scan) uses `usize` and has no such limit.
+            pub fn append_positions<'a, 'out>(
+                &mut self,
+                record: impl Into<Record<'a>>,
+                out: &'out mut Vec<u32>,
+            ) -> Result<&'out [u32], RecordTooLong> {
+                self.0.append_positions(record.into(), $select, out)
             }
         }
     };
@@ -247,10 +252,10 @@ impl MinimizerScanner {
 ///
 /// ```
 /// use bitloom::minimizer::CanonicalMinimizerScanner;
-/// let mut starts = Vec::new();
-/// CanonicalMinimizerScanner::new(3, 3)?.positions(b"AGCGCGG", &mut starts);
+/// let mut out = Vec::new();
+/// let starts = CanonicalMinimizerScanner::new(3, 3)?.append_positions(b"AGCGCGG", &mut out)?;
 /// assert_eq!(starts, [2, 1, 2]);
-/// # Ok::<(), bitloom::minimizer::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
 /// An index finds a sequence on either strand:

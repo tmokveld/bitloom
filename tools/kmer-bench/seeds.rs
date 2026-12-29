@@ -41,7 +41,9 @@ fn jobs(k: usize, s: usize, w: usize) -> [Job; 8] {
                 operation: $operation,
                 rule: $rule,
                 canonical: $canonical,
-                scan: Box::new(move |record, out| scanner.positions(record, out)),
+                scan: Box::new(move |record, out| {
+                    scanner.append_positions(record, out).unwrap();
+                }),
             }
         }};
     }

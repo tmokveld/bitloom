@@ -1,10 +1,7 @@
-use super::{DnaKmerScanner, Error, Ordering, Strand, enumerate, oracle};
-use crate::dna::{PackedDna, PackedDnaView};
-use crate::kmer::{scan_packed, scan_packed_both, scan_packed_canonical};
+use super::{DnaKmerScanner, Ordering, Strand, enumerate, oracle};
+use crate::dna::{PackedDna, PackedDnaView, Record};
 
-// Both scanners must match the same complete, ordered byte-window stream. The
-// callbacks stay calls, which keeps the time to compile this in bounds.
-#[allow(clippy::redundant_closure, reason = "they carry the attribute")]
+// Both input representations must match the complete, ordered byte-window stream.
 fn check(view: PackedDnaView<'_>, ascii: &[u8], k: usize) {
     let upper = ascii.to_ascii_uppercase();
     let expected: Vec<_> = oracle::windows(&upper, k)
@@ -15,94 +12,43 @@ fn check(view: PackedDnaView<'_>, ascii: &[u8], k: usize) {
             let (key, strand) = match bases.cmp(&rc) {
                 Ordering::Less => (f, Strand::Forward),
                 Ordering::Greater => (r, Strand::Reverse),
-                Ordering::Equal => (f, Strand::Palindrome),
+                Ordering::Equal => (f, Strand::Tie),
             };
             (pos, f, r, key, strand)
         })
         .collect();
     let scanner = DnaKmerScanner::new(k).unwrap();
-    for packed in [false, true] {
+    for record in [Record::Ascii(ascii), Record::Packed(view)] {
         let mut answers = expected.iter();
-        let mut forward = |i, w: crate::kmer::DnaKmer| {
-            let &(pos, f, ..) = answers.next().unwrap();
-            assert_eq!((i, w.k(), w.bits()), (pos, k, f));
-        };
-        if packed {
-            scan_packed(
-                view,
-                k,
-                #[inline(never)]
-                |i, w| forward(i, w),
-            )
-            .unwrap();
-        } else {
-            scanner.scan(
-                ascii,
-                #[inline(never)]
-                |i, w| forward(i, w),
-            );
-        }
+        scanner.scan(
+            record,
+            #[inline(never)]
+            |i, w| {
+                let &(pos, f, ..) = answers.next().unwrap();
+                assert_eq!((i, w.k(), w.bits()), (pos, k, f));
+            },
+        );
         assert_eq!(answers.next(), None);
-        answers = expected.iter();
-        let mut both = |i, a: crate::kmer::DnaKmer, b: crate::kmer::DnaKmer| {
-            let &(pos, f, r, ..) = answers.next().unwrap();
-            assert_eq!((i, a.k(), a.bits(), b.k(), b.bits()), (pos, k, f, k, r));
-        };
-        if packed {
-            scan_packed_both(
-                view,
-                k,
-                #[inline(never)]
-                |i, a, b| both(i, a, b),
-            )
-            .unwrap();
-        } else {
-            scanner.scan_both(
-                ascii,
-                #[inline(never)]
-                |i, a, b| both(i, a, b),
-            );
-        }
+        let mut answers = expected.iter();
+        scanner.scan_both(
+            record,
+            #[inline(never)]
+            |i, a, b| {
+                let &(pos, f, r, ..) = answers.next().unwrap();
+                assert_eq!((i, a.k(), a.bits(), b.k(), b.bits()), (pos, k, f, k, r));
+            },
+        );
         assert_eq!(answers.next(), None);
-        answers = expected.iter();
-        let mut canonical = |i, w: crate::kmer::DnaKmer, s| {
-            let &(pos, _, _, key, strand) = answers.next().unwrap();
-            assert_eq!((i, w.k(), w.bits(), s), (pos, k, key, strand));
-        };
-        if packed {
-            scan_packed_canonical(
-                view,
-                k,
-                #[inline(never)]
-                |i, w, s| canonical(i, w, s),
-            )
-            .unwrap();
-        } else {
-            scanner.scan_canonical(
-                ascii,
-                #[inline(never)]
-                |i, w, s| canonical(i, w, s),
-            );
-        }
+        let mut answers = expected.iter();
+        scanner.scan_canonical(
+            record,
+            #[inline(never)]
+            |i, w, s| {
+                let &(pos, _, _, key, strand) = answers.next().unwrap();
+                assert_eq!((i, w.k(), w.bits(), s), (pos, k, key, strand));
+            },
+        );
         assert_eq!(answers.next(), None);
-    }
-}
-
-#[test]
-fn widths_checked_before_empty_or_nonempty_scan() {
-    for dna in [PackedDna::default(), PackedDna::encode(&[b'T'; 64])] {
-        for k in [0, 33, 64, 256, usize::MAX] {
-            let error = Err(Error::InvalidLength { k });
-            assert_eq!(scan_packed(dna.view(), k, |_, _| unreachable!()), error);
-            assert_eq!(
-                scan_packed_both(dna.view(), k, |_, _, _| unreachable!()),
-                error
-            );
-            assert_eq!(
-                scan_packed_canonical(dna.view(), k, |_, _, _| unreachable!()),
-                error
-            );
-        }
     }
 }
 

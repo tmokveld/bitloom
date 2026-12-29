@@ -100,9 +100,10 @@ impl Scanners {
         assert_eq!(starts, want[0], "forward, {context}");
         // Earlier contents remain.
         let mut starts = vec![7];
-        self.0.positions(record, &mut starts);
+        let added = self.0.append_positions(record, &mut starts).unwrap();
+        assert_eq!(added, narrow(&want[0]), "forward, {context}");
         assert_eq!(starts[0], 7);
-        assert_eq!(starts[1..], narrow(&want[0]), "forward, {context}");
+        assert_eq!(starts.len(), 1 + want[0].len());
 
         let mut starts = Vec::new();
         self.1.scan(record, |start, key, strand| {
@@ -110,9 +111,11 @@ impl Scanners {
             starts.push(start);
         });
         assert_eq!(starts, want[1], "canonical, {context}");
-        let mut starts = Vec::new();
-        self.1.positions(record, &mut starts);
-        assert_eq!(starts, narrow(&want[1]), "canonical, {context}");
+        let mut starts = vec![7];
+        let added = self.1.append_positions(record, &mut starts).unwrap();
+        assert_eq!(added, narrow(&want[1]), "canonical, {context}");
+        assert_eq!(starts[0], 7);
+        assert_eq!(starts.len(), 1 + want[1].len());
     }
 
     /// Compare ASCII and packed input with the definition.
@@ -303,7 +306,7 @@ fn both_strands_agree() {
                 let strand = match strand {
                     Strand::Forward => Strand::Reverse,
                     Strand::Reverse => Strand::Forward,
-                    Strand::Palindrome => Strand::Palindrome,
+                    Strand::Tie => Strand::Tie,
                 };
                 reverse.push((text.len() - k - start, key, strand));
             });
@@ -326,8 +329,8 @@ fn closed_leaves_no_large_gaps() {
                 repeats(&mut draw, 3000)
             };
             let mut starts = [Vec::new(), Vec::new()];
-            forward.positions(&text, &mut starts[0]);
-            canonical.positions(&text, &mut starts[1]);
+            forward.append_positions(&text, &mut starts[0]).unwrap();
+            canonical.append_positions(&text, &mut starts[1]).unwrap();
             for starts in starts {
                 let mut next = 0;
                 for start in starts.into_iter().chain([(text.len() + 1 - k) as u32]) {
@@ -345,8 +348,8 @@ fn order_is_fixed() {
     let starts = |(k, s): (usize, usize), open, text: &[u8]| {
         let Scanners(mut forward, mut canonical) = Scanners::new(k, s, open);
         let mut starts = [Vec::new(), Vec::new()];
-        forward.positions(text, &mut starts[0]);
-        canonical.positions(text, &mut starts[1]);
+        forward.append_positions(text, &mut starts[0]).unwrap();
+        canonical.append_positions(text, &mut starts[1]).unwrap();
         starts
     };
     let text = b"GATTACACATTAGCCGTATCGGATCCTTGACAGTACGGTTAACCGATCGTAGCTAGGCTTAACGGCAT";
@@ -429,7 +432,7 @@ fn shapes_are_checked() {
         "CanonicalSyncmerScanner { k: 31, s: 19, open: true, .. }"
     );
     let mut starts = Vec::new();
-    copy.positions(&[b'A'; 40], &mut starts);
+    copy.append_positions(&[b'A'; 40], &mut starts).unwrap();
     assert_eq!(starts.len(), 10);
     // A copy gives the same words, not only the same starts.
     let text = record(&mut random(0x428a_2f98), 500, 3);

@@ -37,7 +37,7 @@ fn canonical(hits: &[Hit], policy: StrandPolicy) -> Vec<(usize, usize, u64, Stra
         let (key, strand) = match (f, r) {
             (Some(f), Some(r)) if f < r => (f, Strand::Forward),
             (Some(f), Some(r)) if f > r => (r, Strand::Reverse),
-            (Some(f), Some(_)) => (f, Strand::Palindrome),
+            (Some(f), Some(_)) => (f, Strand::Tie),
             _ if policy == StrandPolicy::Both => return None,
             (Some(f), None) => (f, Strand::Forward),
             (_, r) => (r?, Strand::Reverse),

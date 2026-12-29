@@ -24,7 +24,7 @@ fn seeds(spec: &SeedSpec, text: &[u8]) -> Seeds {
             (None, Some(key)) => (key, Reverse),
             (Some(f), Some(r)) if f < r => (f, Forward),
             (Some(f), Some(r)) if f > r => (r, Reverse),
-            (Some(key), Some(_)) => (key, Palindrome),
+            (Some(key), Some(_)) => (key, Tie),
         };
         if spec.sampling().is_none_or(|s| s.keeps(key)) {
             seeds.push((pos, key, strand));
@@ -205,6 +205,23 @@ fn lookup_batches() {
     }
     fn shared<T: Send + Sync>() {}
     shared::<SeedIndex>();
+}
+
+#[test]
+fn seed_dimensions() {
+    for spec in [
+        SeedSpec::kmers(21).unwrap(),
+        SeedSpec::canonical_minimizers(21, 11, Modulo).unwrap(),
+        SeedSpec::syncmers(21, 15, Open).unwrap(),
+    ] {
+        assert_eq!((spec.k(), spec.weight(), spec.span()), (21, 21, 21));
+    }
+    let spec = SeedSpec::canonical_spaced("011010", Either)
+        .unwrap()
+        .sample(Sample::one_in(2).unwrap());
+    assert_eq!((spec.k(), spec.weight(), spec.span()), (3, 3, 6));
+    let (loaded, _) = SeedIndex::read_from(&save(&spec)[..]).unwrap();
+    assert_eq!((loaded.postings().k(), loaded.spec().span()), (3, 6));
 }
 
 #[test]

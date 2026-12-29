@@ -59,7 +59,7 @@ For each operation both benchmarks warm up by doubling the number of passes unti
 
 ## Minimizers and syncmers
 
-[Each operation](seeds.rs) writes the starts of its hits to a vector with `positions`. The vector and the scanner are kept from record to record.
+[Each operation](seeds.rs) writes the starts of its hits to a vector with `append_positions`. The vector and the scanner are kept from record to record.
 
 | Operation | Scanner |
 |---|---|

@@ -38,7 +38,7 @@ fn main() -> Result<(), Error> {
 - **One word:** `DnaKmer::encode` requires 1–32 bases. It checks length first, then reports the first invalid byte and its offset. Decoding and display use uppercase ASCII.
 - **One record:** `DnaKmers::new` returns every valid overlapping window in one pass, with zero-based starts in the original slice. A, C, G and T accept either ASCII case. Anything else, including N, U, whitespace and non-ASCII bytes, breaks the run. Remove file formatting first and scan records separately.
 - **Consuming a scan:** `words.fold(init, |acc, (start, word)| ...)` visits every remaining hit in order, even after earlier calls to `next()`. It consumes the iterator. Use `next()` or `find()` when you need to stop early and resume.
-- **One key per strand pair:** `canonical()` chooses the lexicographically smaller spelling and reports `Forward`, `Reverse` or `Palindrome` relative to the input. It never changes coordinates.
+- **One key per strand pair:** `canonical()` chooses the lexicographically smaller spelling and reports `Forward`, `Reverse` or `Tie` relative to the input. It never changes coordinates.
 - **Storage:** A=00, C=01, G=10 and T=11. The last base occupies the low two bits. Keep k alongside raw bits: `A` and `AA` both encode as zero. Every `u64` is a valid 32-mer; there is no reserved missing value.
 
 ## Whole-record scans
@@ -98,7 +98,7 @@ fn main() -> Result<(), Error> {
 
 ### Spaced seeds
 
-A mask keeps some positions of each window. `SpacedScanner` applies one or more masks of any span, with up to 32 kept positions each. A break at a skipped position does not remove a hit. The reverse strand applies the same mask to the reverse complement of the window. `scan_canonical` takes a policy for windows where only one strand is valid.
+A mask keeps some positions of each window. `SpacedScanner` applies one or more masks of any span, with up to 32 kept positions each. A break at a skipped position does not remove a hit. The reverse strand applies the same mask to the reverse complement of the window. `scan_canonical` takes a policy for windows where only one strand is valid. `Strand::Tie` means both orientations gave the same key. For example, the mask `100` selects A from both ACT and its reverse complement AGT.
 
 ```rust
 use bitloom::spaced::{Error, SpacedScanner, StrandPolicy};
@@ -122,17 +122,17 @@ From each window of `w` consecutive k-mers, a minimizer scan selects the one wit
 
 ```rust
 use bitloom::kmer::Strand;
-use bitloom::minimizer::{CanonicalMinimizerScanner, Error};
+use bitloom::minimizer::CanonicalMinimizerScanner;
 
-fn main() -> Result<(), Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let read = b"ACGTGCTCAGAGACTCAGAGGA";
     let mut scanner = CanonicalMinimizerScanner::new(5, 7)?;
     let mut hits = Vec::new();
     scanner.scan(read, |pos, key, strand| hits.push((pos, key.to_string(), strand)));
     assert_eq!(hits[0], (2, "AGCAC".into(), Strand::Reverse));
 
-    let mut starts = Vec::new();
-    scanner.positions(read, &mut starts);
+    let mut out = Vec::new();
+    let starts = scanner.append_positions(read, &mut out)?;
     assert_eq!(starts, [2, 9, 15, 17]);
     Ok(())
 }
@@ -143,7 +143,8 @@ fn main() -> Result<(), Error> {
 - **Order:** The documentation of the `minimizer` module defines the hash and how ties are settled. Both are part of the interface, so selected k-mers can be stored. The two scanners select different k-mers, and so do `new` and `modulo`: use one of them, with the same `k` and `w`, for everything you compare.
 - **Repeats:** Every window decides by itself, also between equal k-mers. In a tandem repeat that is longer than a window, with a unit of up to `w` bases, at least one k-mer per unit is selected. In a run of one base every window selects another k-mer.
 - **Canonical k-mers:** Starts can go back and the same start can come again, which is rare outside of repeats. An odd `k + w - 1` is slightly faster than an even one.
-- **Scanners:** They reuse buffers and take `&mut self`. Give each thread a clone. If you need only the starts, `positions` is faster than `scan`.
+- **Scanners:** They reuse buffers and take `&mut self`. Give each thread a clone.
+- **Starts only** — For minimizers and syncmers, `append_positions` writes `u32` starts to a reusable vector and returns the slice it added. Records longer than `u32::MAX` bases give `RecordTooLong` and leave the vector unchanged. Use `scan` for `usize` starts.
 
 ### Syncmers
 
@@ -151,17 +152,17 @@ A syncmer scan keeps a k-mer for the place of its smallest s-mer, one of the `k 
 
 ```rust
 use bitloom::kmer::Strand;
-use bitloom::syncmer::{CanonicalSyncmerScanner, Error};
+use bitloom::syncmer::CanonicalSyncmerScanner;
 
-fn main() -> Result<(), Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let read = b"ACGTGCTCAGAGACTCAGAGGA";
     let mut scanner = CanonicalSyncmerScanner::open(7, 3)?;
     let mut hits = Vec::new();
     scanner.scan(read, |pos, key, strand| hits.push((pos, key.to_string(), strand)));
     assert_eq!(hits[0], (3, "CTGAGCA".into(), Strand::Reverse));
 
-    let mut starts = Vec::new();
-    CanonicalSyncmerScanner::closed(9, 5)?.positions(read, &mut starts);
+    let mut out = Vec::new();
+    let starts = CanonicalSyncmerScanner::closed(9, 5)?.append_positions(read, &mut out)?;
     assert_eq!(starts, [2, 3, 5, 9, 10, 11, 13]);
     Ok(())
 }
@@ -260,6 +261,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - **Settings** come from `SeedSpec::kmers`, `minimizers`, `syncmers` or `spaced`. Each has a `canonical_` form. A mask needs its own index. Use `.sample(Sample::one_in(n)?)` to filter the selected keys both when building and querying. `index.spec()` gives the settings back.
+- **Seed length** — `spec.weight()` (or `spec.k()`) counts encoded bases. `spec.span()` counts the input positions covered by one hit. The mask `1101` has weight 3 and span 4. For a minimizer both lengths equal the selected k-mer length.
 - **Queries** take ASCII or packed records. The callback receives the query start, key as a `u64`, strand and the indexed hits, even if there are none. Starts follow scanner order, including repeats. Forward scans report `Strand::Forward`. Reuse one query per thread. It owns a scanner and looks up keys in batches, with a fixed amount of space for keys, starts and strands.
 - **Files** use the postings format with a versioned description of the scanner before your own metadata. `read_from_checked` compares the settings before loading the tables. Both readers require a description. Use `Postings::read_from` for raw postings.
 - **Keys** use `AcgtMsb`. For direct lookups with compatible codes, use `index.postings()`. For custom selection or another encoding, build postings directly.
@@ -339,7 +341,7 @@ fn main() -> Result<(), Error> {
 - **Breaks:** No match contains an N or another byte that is no base, and none goes from one record into the next. A pattern with such a byte has no matches, and neither has an empty one.
 - **Strands:** The index holds the records as you give them. `find_both` also searches the reverse complement of a pattern. It gives `None` for that if both are the same, so that no match comes twice.
 - **Order:** Matches come in the order of what follows them, not of their places. Sort them if you need that. The first few are no fair sample of all.
-- **Many patterns:** `find_all`, `find_all_both` and `locate_all` are several times as fast as single calls if the index does not fit the caches.
+- **Many patterns:** `find_all`, `find_all_both` and `locate_all` are several times as fast as single calls if the index does not fit the caches. `locate_all` numbers its input slice from zero. To keep the original read numbers after filtering, collect `(i, matches)` from `find_all` and pass them to `locate_tagged`.
 - **Memory:** About 0.6 bytes for each base, and a little more for each record and each row of breaks. Building takes about 8 bytes for each base.
 - **Limits:** The records can have 2^32 positions together, which is enough for one strand of a human genome. `finish` returns an error if they have more.
 - **Files:** `write_to` saves an index and `read_from` loads it, on any machine. That takes far less time and memory than to build it again. Changed and missing bytes give an error, and so does another version of the format. Save the names of the records with it, as bytes of your own. To replace a file safely, write to a new one and rename it.
@@ -351,7 +353,7 @@ fn main() -> Result<(), Error> {
 
 ```rust
 use bitloom::dna::PackedDna;
-use bitloom::kmer::{Error, Strand, scan_packed_both, scan_packed_canonical};
+use bitloom::kmer::{DnaKmerScanner, Error, Strand};
 
 fn main() -> Result<(), Error> {
     let dna = PackedDna::encode(b"ttAaC?GTTa");
@@ -363,16 +365,16 @@ fn main() -> Result<(), Error> {
     assert_eq!(read.decode(&mut buf).unwrap(), b"AACNGTT");
 
     let mut hits = Vec::new();
-    scan_packed_canonical(read, 3, |i, key, strand| {
+    DnaKmerScanner::new(3)?.scan_canonical(read, |i, key, strand| {
         hits.push((i, key.bits(), strand));
-    })?;
+    });
     assert_eq!(hits, [(0, 1, Strand::Forward), (4, 1, Strand::Reverse)]);
 
     let tail = read.slice(4..7).unwrap();
-    scan_packed_both(tail, 2, |i, f, r| {
+    DnaKmerScanner::new(2)?.scan_both(tail, |i, f, r| {
         assert_eq!(f.reverse_complement(), r);
         assert!(i < 2);
-    })?;
+    });
     Ok(())
 }
 ```
@@ -380,7 +382,7 @@ fn main() -> Result<(), Error> {
 - **Normalization:** Each byte keeps its position. A/C/G/T decode in uppercase. Every other byte becomes one break, decoded as `N`. Neither original case nor the identity of ambiguous or invalid bytes survives. A short decode buffer returns `None` without writing.
 - **Storage:** `ceil(n/4)` payload bytes plus `ceil(n/8)` validity bytes only for records containing breaks, excluding allocation overhead and spare capacity. An all-valid million bases takes 250,000 bytes; with breaks it takes 375,000. `repack` reuses the owner's allocations and retains their capacity. No reverse strand or guard bytes are stored.
 - **Byte layout:** `payload()` stores A/C/G/T as 0/1/2/3 with the first pair in the high bits. Breaks and unused pairs are zero. `validity()` is `None` for all-valid records; otherwise the first position is bit zero, with a set bit for a valid base. Unused flags are zero. Keep the logical length with both planes. `PackedDnaView::from_parts` checks the bit ranges of external slices; it accepts independent starting bits and ignores payload under clear flags. Omitting flags asserts that every position is valid.
-- **Direct scans:** `kmer::scan_packed`, `scan_packed_canonical` and `scan_packed_both` accept a view and k in `1..=32`. They skip exactly the windows containing breaks, without decoding or allocating. Every scanner also accepts a view. Slice records separately: packing concatenated data does not mark record boundaries.
+- **Direct scans** — Every scanner accepts a view. `DnaKmerScanner` skips exactly the windows containing breaks, without decoding or allocating. Slice records separately: packing concatenated data does not mark record boundaries.
 - **Other layouts:** `dna::pack_codes` writes the digits of any `format` into your own buffers, and `PackedDna::from_codes` reads them back.
 - **Choosing a path:** For one pass over ASCII, start with `DnaKmers` or a scanner. Pack to reduce retained storage, take many subviews or reuse a record across widths. If all bases are known to be valid, `PackedDna::encode_trusted` and `Record::Trusted` skip the check. `simd` changes neither the stored bytes nor the order of callbacks. Compare the full workload: a faster reduction need not speed up writing every hit or repay construction.
 

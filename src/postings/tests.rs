@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 mod file;
 mod fixed;
 
-const STRANDS: [Strand; 3] = [Strand::Forward, Strand::Reverse, Strand::Palindrome];
+const STRANDS: [Strand; 3] = [Strand::Forward, Strand::Reverse, Strand::Tie];
 
 struct Rng(u64);
 
@@ -355,7 +355,7 @@ fn hits_are_an_iterator() {
     let seeds = vec![
         (1, 5, 3, Strand::Reverse),
         (1, 2, 3, Strand::Forward),
-        (2, 0, 1, Strand::Palindrome),
+        (2, 0, 1, Strand::Tie),
     ];
     let postings = check(2, &seeds, &[0, 2, 15, 16]);
     let hits = seeds.iter().map(|&(record, start, _, strand)| Hit {

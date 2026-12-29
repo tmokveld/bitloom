@@ -59,6 +59,17 @@ impl DnaKmerScanner {
 
     /// Visit every valid `(start, word)` in increasing order, including
     /// overlapping and repeated words. Does not compute reverse complements.
+    /// For a packed slice, starts are relative to the slice.
+    ///
+    /// ```
+    /// use bitloom::{dna::PackedDna, kmer::DnaKmerScanner};
+    /// let dna = PackedDna::encode(b"TACNGT");
+    /// let view = dna.view().slice(1..6).unwrap();
+    /// let mut hits = Vec::new();
+    /// DnaKmerScanner::new(2)?.scan(view, |i, w| hits.push((i, w.bits())));
+    /// assert_eq!(hits, [(0, 1), (3, 11)]);
+    /// # Ok::<(), bitloom::kmer::Error>(())
+    /// ```
     #[inline(always)]
     pub fn scan<'a>(&self, record: impl Into<Record<'a>>, mut visit: impl FnMut(usize, DnaKmer)) {
         self.codes.scan(
@@ -79,7 +90,7 @@ impl DnaKmerScanner {
     ///     hits.push((i, key.bits(), strand));
     /// });
     /// assert_eq!(hits, [(0, 1, Strand::Forward), (3, 1, Strand::Reverse),
-    ///                   (4, 12, Strand::Palindrome), (5, 3, Strand::Palindrome)]);
+    ///                   (4, 12, Strand::Tie), (5, 3, Strand::Tie)]);
     /// # Ok::<(), bitloom::kmer::Error>(())
     /// ```
     #[inline(always)]
