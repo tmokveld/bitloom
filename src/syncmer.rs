@@ -58,7 +58,7 @@ use crate::select::{Scan, Select, Selector, Shape};
 use core::fmt;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Lengths that a scanner does not support.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,17 +97,23 @@ struct Syncmers {
     open: bool,
 }
 
+/// Check the lengths without allocating a scanner.
+pub(crate) fn validate(k: usize, s: usize, open: bool) -> Result<(), Error> {
+    if !(1..=DnaKmer::MAX_K).contains(&k) {
+        return Err(Error::InvalidLength { k });
+    }
+    if !(1..k).contains(&s) {
+        return Err(Error::InvalidPart { k, s });
+    }
+    if open && (k - s) % 2 == 1 {
+        return Err(Error::NoMiddle { k, s });
+    }
+    Ok(())
+}
+
 impl Syncmers {
     fn new(k: usize, s: usize, open: bool) -> Result<Self, Error> {
-        if !(1..=DnaKmer::MAX_K).contains(&k) {
-            return Err(Error::InvalidLength { k });
-        }
-        if !(1..k).contains(&s) {
-            return Err(Error::InvalidPart { k, s });
-        }
-        if open && (k - s) % 2 == 1 {
-            return Err(Error::NoMiddle { k, s });
-        }
+        validate(k, s, open)?;
         // A window of s-mers is a k-mer.
         let shape = Shape {
             t: s,

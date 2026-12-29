@@ -114,6 +114,18 @@ impl Sample {
         }
     }
 
+    /// The inclusive upper bound stored in a seed index.
+    pub(crate) fn limit(self) -> u64 {
+        self.limit
+    }
+
+    /// Some bounds cannot come from any denominator. The largest candidate
+    /// for a positive bound L is floor(MAX/L). Check it in the forward direction.
+    pub(crate) fn from_limit(limit: u64) -> Option<Self> {
+        let sample = Self::one_in(u64::MAX.checked_div(limit)?).ok()?;
+        (sample.limit == limit).then_some(sample)
+    }
+
     /// Whether the sample has this key, such as the bits of a k-mer or a spaced word.
     #[inline]
     pub const fn keeps(self, key: u64) -> bool {

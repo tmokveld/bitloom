@@ -35,6 +35,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! To build and query with the same scanner, also after loading a file, see
+//! [`seed_index`](crate::seed_index).
+//!
 //! # Keys
 //!
 //! A key is the code of `k` bases, such as [`DnaKmer::bits`](crate::kmer::DnaKmer::bits)
@@ -124,7 +127,7 @@ mod tests;
 /// Keys that are looked up together. The reads of many keys overlap more, but their arrays
 /// take time to set up, which a call with few keys does not make up for.
 const FEW: usize = 64;
-const MANY: usize = 256;
+pub(crate) const MANY: usize = 256;
 
 /// A length that is not supported, or too much for one index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -3,7 +3,7 @@
 [![CI](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers, syncmers and samples of k-mers**, and for finding where such seeds or patterns of any length occur. Scan ASCII once or pack a record for repeated queries. Borrowed operations need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
+Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers, syncmers and samples of k-mers**, and for finding where such seeds or patterns of any length occur. Scan ASCII once or pack a record for repeated queries. Borrowed views and k-mer scans need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
 
 ## Rust API
 
@@ -222,6 +222,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | What two genomes or samples have in common | K-mers with a `Sample` |
 | Distant sequences with few insertions and deletions | Spaced seeds, all or with a `Sample` |
 
+## Seed indexes
+
+A `SeedIndex` keeps the settings of a scan with the postings of its seeds. Give
+the builder whole records. Save the index and a later program can query it
+without knowing which scanner built it.
+
+```rust
+use bitloom::seed_index::{MinimizerRule, ReadError, SeedIndex, SeedIndexBuilder, SeedSpec};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let spec = SeedSpec::canonical_minimizers(21, 11, MinimizerRule::Modulo)?;
+    let mut builder = SeedIndexBuilder::new(spec);
+    let record = b"GATTACACATTAGCCGTATCGGATCCTTGACAGTACGGTTAACCGATCGTAGCTAGGCTTAACGGCAT";
+    builder.add(0, record);
+    let index = builder.finish()?;
+    let mut bytes = Vec::new();
+    index.write_to(&mut bytes, b"reference")?;
+
+    let (loaded, metadata) = SeedIndex::read_from(&bytes[..])?;
+    assert_eq!(metadata, b"reference");
+    let mut query = loaded.query();
+    let mut pairs = Vec::new();
+    query.lookup(record, |start, _key, _strand, hits| {
+        if hits.len() <= 100 {
+            pairs.extend(hits.map(|hit| (start, hit.start)));
+        }
+    });
+    assert!(!pairs.is_empty());
+    assert!(pairs.iter().all(|(a, b)| a == b));
+
+    let other = SeedSpec::canonical_minimizers(21, 11, MinimizerRule::Standard)?;
+    assert!(matches!(SeedIndex::read_from_checked(&bytes[..], &other),
+                     Err(ReadError::Mismatch { .. })));
+    Ok(())
+}
+```
+
+- **Settings** come from `SeedSpec::kmers`, `minimizers`, `syncmers` or `spaced`. Each has a `canonical_` form. A mask needs its own index. Use `.sample(Sample::one_in(n)?)` to filter the selected keys both when building and querying. `index.spec()` gives the settings back.
+- **Queries** take ASCII or packed records. The callback receives the query start, key as a `u64`, strand and the indexed hits, even if there are none. Starts follow scanner order, including repeats. Forward scans report `Strand::Forward`. Reuse one query per thread. It owns a scanner and looks up keys in batches, with a fixed amount of space for keys, starts and strands.
+- **Files** use the postings format with a versioned description of the scanner before your own metadata. `read_from_checked` compares the settings before loading the tables. Both readers require a description. Use `Postings::read_from` for raw postings.
+- **Keys** use `AcgtMsb`. For direct lookups with compatible codes, use `index.postings()`. For custom selection or another encoding, build postings directly.
+
 ## Postings
 
 Postings tell where a key occurs in a set of records. A `PostingsBuilder` takes the seeds of any scan above. `finish` sorts them, and the result is read-only.
@@ -262,7 +304,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Lookups:** Collect the keys of a read and use `lookup_all`. In postings that do not fit the caches it is faster than one `lookup` after the other.
 - **Memory:** About 13 bytes for each distinct key, or 21 if `k` is large for the number of keys, and 8 more for each seed of a key that occurs again. Each seed also takes 16 bytes until `finish` returns.
 - **Limits:** The records can span 2^32 positions together. `finish` returns an error if they span more.
-- **Files:** `write_to` saves postings and `read_from` loads them, on any machine. Changed and missing bytes give an error, and so does another version of the format. Save the scanner, its lengths and the names of the records with them, as bytes of your own. To replace a file safely, write to a new one and rename it.
+- **Files:** `write_to` saves postings and `read_from` loads them, on any machine. Changed and missing bytes give an error, and so does another version of the format. Save the scanner settings and the names of the records as bytes of your own, or use a [seed index](#seed-indexes) to keep the settings for you. To replace a file safely, write to a new one and rename it.
 - **Threads:** They can share postings. For a small set of seeds, a `HashMap` with `hash::Mix` does as well.
 
 ## FM-index

@@ -91,11 +91,20 @@ impl Postings {
     /// Returns a [`ReadError`] if `input` fails or does not hold postings that this version
     /// can read.
     pub fn read_from(mut input: impl Read) -> Result<(Self, Vec<u8>), ReadError> {
-        Self::read(&mut input)
+        Self::read_with(&mut input, |_, bytes| Ok(bytes))
     }
 
-    fn read(input: &mut dyn Read) -> Result<(Self, Vec<u8>), ReadError> {
-        let (mut source, header, metadata) = Source::new::<Header>(input)?;
+    /// Check the caller's metadata before allocating the tables.
+    pub(crate) fn read_with<T, E: From<ReadError>>(
+        input: &mut dyn Read,
+        check: impl FnOnce(usize, Vec<u8>) -> Result<T, E>,
+    ) -> Result<(Self, T), E> {
+        let (source, header, metadata) = Source::new::<Header>(input)?;
+        let data = check(header.k as usize, metadata)?;
+        Ok((Self::read_tables(source, header)?, data))
+    }
+
+    fn read_tables(mut source: Source<'_>, header: Header) -> Result<Self, ReadError> {
         let records = source.records(header.records)?;
         let lists = source.section(header.words, |&bytes| u64::from_le_bytes(bytes))?;
         let lines = if header.slots as usize == Narrow::SLOTS {
@@ -113,7 +122,7 @@ impl Postings {
             len: usize::try_from(header.seeds).map_err(|_| ReadError::TooLarge)?,
         };
         if postings.is_sound() {
-            Ok((postings, metadata))
+            Ok(postings)
         } else {
             Err(ReadError::Damaged)
         }

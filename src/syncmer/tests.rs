@@ -55,7 +55,7 @@ fn is_kept(kmer: &[u8], s: usize, open: bool, canonical: bool) -> bool {
     }
 }
 
-fn expected(text: &[u8], k: usize, s: usize, open: bool) -> [Vec<usize>; 2] {
+pub(crate) fn expected(text: &[u8], k: usize, s: usize, open: bool) -> [Vec<usize>; 2] {
     [false, true].map(|canonical| {
         let kmers = text.windows(k).enumerate();
         let kept = kmers.filter(|(_, kmer)| is_kept(kmer, s, open, canonical));

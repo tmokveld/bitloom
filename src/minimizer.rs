@@ -88,7 +88,7 @@ use crate::select::{MAX_W, Scan, Selector, Shape};
 use core::fmt;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// A length or window that a scanner does not support.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,14 +112,19 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-/// Prepare to rank k-mers by the hash of `part(k, w)` bases at a time.
-fn checked(k: usize, w: usize, part: fn(usize, usize) -> usize) -> Result<Scan, Error> {
+/// Check the lengths without allocating a scanner.
+pub(crate) fn validate(k: usize, w: usize) -> Result<(), Error> {
     if !(1..=DnaKmer::MAX_K).contains(&k) {
         return Err(Error::InvalidLength { k });
     }
     if !(1..=MAX_W).contains(&w) {
         return Err(Error::InvalidWindow { w });
     }
+    Ok(())
+}
+
+fn checked(k: usize, w: usize, part: fn(usize, usize) -> usize) -> Result<Scan, Error> {
+    validate(k, w)?;
     let t = part(k, w);
     Ok(Scan::new(Shape { t, k, w }, k))
 }

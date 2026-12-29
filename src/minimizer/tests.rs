@@ -69,7 +69,12 @@ fn ranks(text: &[u8], k: usize, w: usize, canonical: bool, modulo: bool) -> Vec<
     kmers.collect()
 }
 
-fn expected(text: &[u8], (k, w): (usize, usize), canonical: bool, modulo: bool) -> Vec<usize> {
+pub(crate) fn expected(
+    text: &[u8],
+    (k, w): (usize, usize),
+    canonical: bool,
+    modulo: bool,
+) -> Vec<usize> {
     let ranks = ranks(text, k, w, canonical, modulo);
     let mut starts: Vec<usize> = Vec::new();
     for (first, window) in ranks.windows(w).enumerate() {
