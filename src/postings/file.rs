@@ -60,7 +60,7 @@ impl Postings {
             seeds: self.len as u64,
             homes: self.plan.homes,
             places: self.records.end,
-            records: self.records.ids.len() as u64,
+            records: self.records.entries.len() as u64,
             words: self.lists.len() as u64,
             lines: lines as u64,
         };

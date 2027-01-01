@@ -62,7 +62,7 @@ impl FmIndex {
             runs: self.begins.len() as u64,
             places: self.places.places.len() as u64,
             end: self.records.end,
-            records: self.records.ids.len() as u64,
+            records: self.records.entries.len() as u64,
         };
         let mut sink = Sink::new(output, &header, metadata)?;
         sink.records(&self.records)?;

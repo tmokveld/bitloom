@@ -22,7 +22,7 @@
 //! Nothing that follows from the rest is stored, unless it is a part of what memory holds.
 
 use crate::hash::mix64;
-use crate::records::Records;
+use crate::records::{Entries, Records};
 use core::ops::Range;
 use core::{array, fmt};
 use std::io::{self, Read, Write};
@@ -204,15 +204,18 @@ impl<'a> Sink<'a> {
     pub(crate) fn section<T, const N: usize>(
         &mut self,
         items: &[T],
-        bytes: impl Fn(&T) -> [u8; N],
+        bytes: impl FnMut(&T) -> [u8; N],
     ) -> io::Result<()> {
         self.blocks(items, false, bytes)
     }
 
     /// Write the two sections of [`records_sections`].
     pub(crate) fn records(&mut self, records: &Records) -> io::Result<()> {
-        self.section(&records.begins, |begin| begin.to_le_bytes())?;
-        self.section(&records.ids, |&id| (id as u64).to_le_bytes())
+        let entries = &records.entries;
+        self.section(entries.low(), |entry| entry.begin.to_le_bytes())?;
+        // As many numbers as entries, and both in order.
+        let mut ids = entries.ids();
+        self.section(entries.low(), |_| ids.next().unwrap_or(0).to_le_bytes())
     }
 
     /// Write the end.
@@ -227,7 +230,7 @@ impl<'a> Sink<'a> {
         &mut self,
         mut items: &[T],
         sealed: bool,
-        bytes: impl Fn(&T) -> [u8; N],
+        mut bytes: impl FnMut(&T) -> [u8; N],
     ) -> io::Result<()> {
         if items.is_empty() && !sealed {
             return Ok(());
@@ -237,7 +240,7 @@ impl<'a> Sink<'a> {
             items = left;
             let seal = if left.is_empty() && sealed { 8 } else { 0 };
             self.buffer.clear();
-            self.buffer.extend(now.iter().flat_map(&bytes));
+            self.buffer.extend(now.iter().flat_map(&mut bytes));
             let len = (now.len() * N + seal).next_multiple_of(64);
             self.buffer.resize(len, 0);
             self.sum.add(&self.buffer);
@@ -314,14 +317,16 @@ impl<'a> Source<'a> {
 
     /// Read the two sections of [`records_sections`].
     pub(crate) fn records(&mut self, count: u64) -> Result<Unchecked, ReadError> {
-        let begins = self.section(count, |&bytes| u32::from_le_bytes(bytes))?;
-        let mut fits = true;
-        let ids = self.section(count, |&bytes| {
-            let id = usize::try_from(u64::from_le_bytes(bytes));
-            fits &= id.is_ok();
-            id.unwrap_or(0)
+        let begins = self.section(count, |&bytes| u32::from_le_bytes(bytes).into())?;
+        let mut entries = Entries::from_begins(begins);
+        let (mut index, mut fits) = (0, true);
+        self.section(count, |&bytes| {
+            let id = u64::from_le_bytes(bytes);
+            fits &= usize::try_from(id).is_ok();
+            entries.set_id(index, id);
+            index += 1;
         })?;
-        Ok(Unchecked { begins, ids, fits })
+        Ok(Unchecked { entries, fits })
     }
 
     /// Read the end. After this, only a file made up on purpose can be wrong.
@@ -396,8 +401,7 @@ pub(crate) const fn records_sections(records: u64) -> [(u64, u64); 2] {
 
 /// Records from a file before anything is known about them.
 pub(crate) struct Unchecked {
-    begins: Vec<u32>,
-    ids: Vec<usize>,
+    entries: Entries,
     /// Whether all numbers fit `usize`.
     fits: bool,
 }
@@ -408,6 +412,6 @@ impl Unchecked {
         if !self.fits {
             return Err(ReadError::TooLarge);
         }
-        Records::new(self.begins, self.ids, end).ok_or(ReadError::Damaged)
+        Records::new(self.entries, end).ok_or(ReadError::Damaged)
     }
 }

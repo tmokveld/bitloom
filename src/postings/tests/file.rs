@@ -7,6 +7,7 @@ use super::super::lines::{Plan, Value};
 use super::*;
 use crate::file::tests::{Slow, seal, set, word};
 use crate::file::{BUFFER, ReadError};
+use crate::kmer::Strand::Forward;
 use std::error::Error as _;
 use std::io::ErrorKind;
 
@@ -581,5 +582,28 @@ fn record_numbers_beyond_32_bits() {
         assert_eq!(records.iter().max(), Some(&(1 << 32)));
     } else {
         assert!(matches!(result, Err(ReadError::TooLarge)));
+    }
+}
+
+/// Numbers with equal halves, and some before the first that needs more than 32 bits.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn record_numbers_of_any_size() {
+    let high = 1 << 32;
+    let ids = [0, 7, high - 1, high, high + 7, 5 * high + 7, usize::MAX];
+    for ids in [&ids[..], &ids[..3], &ids[2..], &ids[4..]] {
+        let mut builder = PostingsBuilder::new(3).unwrap();
+        for (i, &id) in ids.iter().enumerate() {
+            builder.add(id, 2 * i, 9, Forward);
+            builder.add(id, 2 * i + 1, i as u64, Forward);
+        }
+        let built = builder.finish().unwrap();
+        let bytes = save(&built, b"");
+        let (loaded, _) = Postings::read_from(&bytes[..]).unwrap();
+        assert_eq!(save(&loaded, b""), bytes);
+        for postings in [&built, &loaded] {
+            let hits = postings.lookup(9).map(|hit| (hit.record, hit.start));
+            assert!(hits.eq(ids.iter().enumerate().map(|(i, &id)| (id, 2 * i))));
+        }
     }
 }

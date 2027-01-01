@@ -48,7 +48,7 @@ fn small(long: bool) -> FmIndex {
     let index = builder.finish().unwrap();
     assert_eq!(index.fronts.lines.len(), if long { 4 } else { 2 });
     assert_eq!(index.places.marks.len(), if long { 2 } else { 1 });
-    assert_eq!((index.begins.len(), index.records.ids.len()), (6, 3));
+    assert_eq!((index.begins.len(), index.records.entries.len()), (6, 3));
     index
 }
 
@@ -63,10 +63,12 @@ fn matches_of_all(index: &FmIndex) -> Vec<Vec<Match>> {
     }
     let records = &index.records;
     for found in all.iter().flatten() {
-        let record = records.ids.iter().position(|&id| id == found.record);
+        let mut ids = records.entries.ids();
+        let record = ids.position(|id| id == found.record as u64);
         let record = record.unwrap();
-        let next = records.begins.get(record + 1).copied().map(u64::from);
-        let end = next.unwrap_or(records.end) - u64::from(records.begins[record]);
+        let begin = |record: usize| Some(u64::from(records.entries.low().get(record)?.begin));
+        let next = begin(record + 1);
+        let end = next.unwrap_or(records.end) - begin(record).unwrap();
         assert!((found.start as u64) < end);
     }
     all
