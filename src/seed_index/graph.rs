@@ -146,7 +146,7 @@ use core::slice;
 
 mod file;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use file::ReadError;
 

@@ -240,13 +240,13 @@ impl<'a> Segments<'a> {
 }
 
 /// For the index of every strand those of its successors, each once and in order.
-struct Links {
+pub(crate) struct Links {
     begins: Vec<usize>,
-    to: Vec<usize>,
+    pub(crate) to: Vec<usize>,
 }
 
 impl Links {
-    fn new(graph: &Segments<'_>) -> Result<Self, Error> {
+    pub(crate) fn new(graph: &Segments<'_>) -> Result<Self, Error> {
         if let Some(i) = graph.records.iter().position(Record::is_empty) {
             let segment = graph.numbers[i];
             return Err(Error::EmptySegment { segment });
@@ -278,7 +278,7 @@ impl Links {
     }
 
     /// Where the successors of a strand are in `to`.
-    fn of(&self, index: usize) -> Range<usize> {
+    pub(crate) fn of(&self, index: usize) -> Range<usize> {
         self.begins[index]..self.begins[index + 1]
     }
 }

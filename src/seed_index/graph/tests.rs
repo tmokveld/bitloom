@@ -17,11 +17,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A graph that owns its bases.
 #[derive(Clone, Debug, Default)]
-struct Plain {
-    texts: BTreeMap<usize, Vec<u8>>,
-    links: Vec<(usize, usize)>,
+pub(crate) struct Plain {
+    pub(crate) texts: BTreeMap<usize, Vec<u8>>,
+    pub(crate) links: Vec<(usize, usize)>,
     /// Numbers of segments are even then, and the next one is the reverse complement.
-    both: bool,
+    pub(crate) both: bool,
 }
 
 /// For every start that is complete its keys with their strands. A minimizer can also begin at a
@@ -29,14 +29,14 @@ struct Plain {
 type Expected = BTreeMap<(usize, usize), BTreeSet<(u64, u8)>>;
 
 /// What a walk spells, with the segment and start of each base.
-type Walk = Vec<(u8, (usize, usize))>;
+pub(crate) type Walk = Vec<(u8, (usize, usize))>;
 
-fn spell(walk: &Walk) -> Vec<u8> {
+pub(crate) fn spell(walk: &Walk) -> Vec<u8> {
     walk.iter().map(|base| base.0).collect()
 }
 
 impl Plain {
-    fn new(texts: &[(usize, &str)], links: &[(usize, usize)]) -> Self {
+    pub(crate) fn new(texts: &[(usize, &str)], links: &[(usize, usize)]) -> Self {
         Self {
             texts: texts.iter().map(|&(id, text)| (id, text.into())).collect(),
             links: links.to_vec(),
@@ -45,11 +45,11 @@ impl Plain {
     }
 
     /// The same numbers and links, which are those of strands now.
-    fn with_both(self) -> Self {
+    pub(crate) fn with_both(self) -> Self {
         Self { both: true, ..self }
     }
 
-    fn segments(&self) -> Segments<'_> {
+    pub(crate) fn segments(&self) -> Segments<'_> {
         let mut graph = if self.both {
             Segments::both_strands()
         } else {
@@ -65,7 +65,7 @@ impl Plain {
     }
 
     /// All links, also as they are from the other end.
-    fn all_links(&self) -> BTreeSet<(usize, usize)> {
+    pub(crate) fn all_links(&self) -> BTreeSet<(usize, usize)> {
         let links = self.links.iter().flat_map(|&(from, to)| {
             let other = self.both.then_some((to ^ 1, from ^ 1));
             [Some((from, to)), other]
@@ -82,7 +82,7 @@ impl Plain {
     }
 
     /// Every segment, or every strand.
-    fn numbers(&self) -> Vec<usize> {
+    pub(crate) fn numbers(&self) -> Vec<usize> {
         let numbers = self
             .texts
             .keys()
@@ -90,7 +90,7 @@ impl Plain {
         numbers.collect()
     }
 
-    fn text(&self, number: usize) -> Vec<u8> {
+    pub(crate) fn text(&self, number: usize) -> Vec<u8> {
         if self.both && number % 2 == 1 {
             opposite(&self.texts[&(number - 1)])
         } else {
@@ -112,7 +112,7 @@ impl Plain {
     }
 
     /// Each walk of `need` bases from a start, or all of it if it ends early.
-    fn walks(&self, segment: usize, start: usize, need: usize) -> Vec<Walk> {
+    pub(crate) fn walks(&self, segment: usize, start: usize, need: usize) -> Vec<Walk> {
         let text = self.text(segment).into_iter().enumerate().skip(start);
         let text: Walk = text.map(|(i, base)| (base, (segment, i))).collect();
         let next = self.next(segment);
@@ -252,7 +252,7 @@ fn both_strands_of_a_key() {
 }
 
 /// Few segments, most of them short, with cycles, loops, dead ends and breaks.
-fn small(draw: &mut impl FnMut() -> usize) -> Plain {
+pub(crate) fn small(draw: &mut impl FnMut() -> usize) -> Plain {
     let count = 1 + draw() % 7;
     let texts = (0..count).map(|i| {
         let len = [1, 1, 1, 2, 3, 4, 9][draw() % 7];
@@ -274,7 +274,7 @@ fn small(draw: &mut impl FnMut() -> usize) -> Plain {
 }
 
 /// The same with links between any strands.
-fn small_with_both(draw: &mut impl FnMut() -> usize) -> Plain {
+pub(crate) fn small_with_both(draw: &mut impl FnMut() -> usize) -> Plain {
     let mut graph = small(draw).with_both();
     graph.texts = graph.texts.into_iter().map(|(n, t)| (2 * n, t)).collect();
     for link in &mut graph.links {

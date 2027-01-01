@@ -139,6 +139,7 @@ use search::{Search, is_palindrome};
 
 mod file;
 mod fronts;
+pub mod graph;
 mod places;
 mod search;
 #[cfg(test)]
