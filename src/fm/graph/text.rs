@@ -29,6 +29,7 @@ pub(super) struct Head {
     pub(super) ends: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Text {
     /// 0 to 3 for a base or [`BREAK`], and [`LAST`].
     bases: Vec<u8>,

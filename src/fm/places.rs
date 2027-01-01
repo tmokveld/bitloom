@@ -44,15 +44,18 @@ pub(super) struct Places {
 impl Places {
     /// From the place of each row, `None` if its suffix does not begin with a base.
     pub(super) fn new(rows: impl ExactSizeIterator<Item = Option<u32>>) -> Self {
+        Self::store(rows.map(|place| place.filter(|place| place.is_multiple_of(STEP))))
+    }
+
+    /// From what to store for each row.
+    pub(super) fn store(rows: impl ExactSizeIterator<Item = Option<u32>>) -> Self {
         let lines = rows.len().div_ceil(ROWS);
         let mut rows = rows;
         let mut places = Vec::with_capacity(rows.len() / STEP as usize + 1);
         let marks = (0..lines).map(|_| {
             let mut marks = [places.len() as u64, 0, 0, 0, 0, 0, 0, 0];
             for (i, place) in (COUNT..).zip(rows.by_ref().take(ROWS)) {
-                if let Some(place) = place
-                    && place.is_multiple_of(STEP)
-                {
+                if let Some(place) = place {
                     places.push(place);
                     marks[i / 64] |= 1 << (i % 64);
                 }

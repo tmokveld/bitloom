@@ -9,7 +9,7 @@ use crate::dna::Record;
 
 /// The base at `at`: 0 to 3 for A, C, G and T, more for a break.
 #[inline(always)]
-fn base(pattern: &Record<'_>, at: usize) -> usize {
+pub(super) fn base(pattern: &Record<'_>, at: usize) -> usize {
     let code = match pattern {
         Record::Ascii(text) => CODES[usize::from(text[at])],
         // As the builder reads them.

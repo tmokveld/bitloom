@@ -240,6 +240,7 @@ impl<'a> Segments<'a> {
 }
 
 /// For the index of every strand those of its successors, each once and in order.
+#[derive(Clone)]
 pub(crate) struct Links {
     begins: Vec<usize>,
     pub(crate) to: Vec<usize>,
