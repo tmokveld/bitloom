@@ -62,10 +62,11 @@
 //!
 //! A seed on a walk can also be read from its other end. **It has a hit at one of the two
 //! ends,** not at both: on a forward strand if there is one, and otherwise where the number,
-//! then the start, is lower. So seeds inside of a segment are always on its forward strand, and
-//! lookups give no hit twice. Only if the same key goes from one start to several ends, some of
-//! these can have hits of their own. Each strand has its starts, and it is enough for a seed
-//! that one of its two walks is complete.
+//! then the start, is lower. So seeds inside of a segment are always on its forward strand.
+//! Walks that share one end of a seed but not the other can each keep a different end.
+//!
+//! Starts are complete or skipped on each strand by itself. A window can be read from either
+//! end, and its seed has a hit if one of these two starts is complete.
 //!
 //! ```
 //! use bitloom::kmer::Strand;
@@ -102,8 +103,9 @@
 //!
 //! Canonical settings cover reads of both strands, the others only reads in the direction of
 //! the links. A minimizer from the other strand can begin elsewhere in the same window, with
-//! the same key, if that window is its own reverse complement. If [`GraphSeedIndex::skipped`] is not zero, a read without hits shows nothing
-//! unless you check that none of the skipped starts matter to it.
+//! the same key, if that window is its own reverse complement. If [`GraphSeedIndex::skipped`]
+//! is not zero, a read without hits shows nothing unless you check that none of the skipped
+//! starts matter to it.
 //!
 //! # The limit on walks
 //!
@@ -280,8 +282,7 @@ impl Linked {
 }
 
 /// Add the seeds of one strand in order and each once: those inside of it, and those of `linked`
-/// that begin in it. Those inside of a reverse complement are also in the segment itself, and
-/// have their places there.
+/// that begin in it.
 fn add_segment(
     builder: &mut SeedIndexBuilder,
     graph: &Segments<'_>,
@@ -294,6 +295,7 @@ fn add_segment(
     let (len, span, window) = (side.len(), builder.spec.span(), builder.spec.window());
     inside.clear();
     if graph.has_both() && index % 2 == 1 {
+        // All that is inside of a reverse complement is kept in the segment itself.
     } else if window > span {
         // Each window settles ties by itself, so a later one can select an earlier seed, and
         // also one that came before.

@@ -699,11 +699,11 @@ fn long_walk(
 }
 
 /// A read of a walk finds the place of each of its seeds, and so does its other strand with
-/// canonical seeds.
+/// canonical seeds. With both strands it is enough that a window is complete from one end.
 #[test]
 fn reads_of_walks() {
     let mut draw = random(77);
-    let (mut found, mut missing, mut elsewhere) = (0, 0, 0);
+    let (mut found, mut missing, mut elsewhere, mut rescued) = (0, 0, 0, 0);
     for spec in specs().into_iter().chain(long_specs()) {
         // How much earlier than a seed the window can begin that selects it.
         let before = spec.window() - spec.span();
@@ -726,11 +726,19 @@ fn reads_of_walks() {
                         (start, strand)
                     };
                     let windows = at.saturating_sub(before)..=at.min(read.len() - spec.window());
-                    let skips = windows.clone().filter(|&i| skipped.contains(&places[i]));
-                    let skips = skips.count();
+                    let complete = |i: usize| !skipped.contains(&places[i]);
+                    let from_other_end = |i: usize| {
+                        let last = places[i + spec.window() - 1];
+                        let start = graph.texts[&(last.0 & !1)].len() - 1 - last.1;
+                        !skipped.contains(&(last.0 ^ 1, start))
+                    };
+                    let all = windows.clone().all(complete);
+                    let either =
+                        graph.both && windows.clone().all(|i| complete(i) || from_other_end(i));
                     // A window that is its own reverse complement can select another start from
                     // the other strand, with the same key.
-                    let near = if turned { before } else { 0 };
+                    let wide = turned || !all;
+                    let near = if wide { before } else { 0 };
                     let near = at.saturating_sub(near)..=(at + near).min(places.len() - 1);
                     let near = *near.start()..=(*near.end()).min(places.len() - spec.span());
                     let kept = near.map(|i| {
@@ -742,10 +750,11 @@ fn reads_of_walks() {
                     let kept: Vec<_> = kept.collect();
                     let hit = hits.any(|hit| {
                         let same = |end: &Hit| (end.record, end.start) == (hit.record, hit.start);
-                        kept.contains(&hit) || before > 0 && turned && kept.iter().any(same)
+                        kept.contains(&hit) || before > 0 && wide && kept.iter().any(same)
                     });
-                    if skips == 0 {
+                    if all || either {
                         assert!(hit, "{spec}, {turned}");
+                        rescued += usize::from(!all);
                     } else if before == 0 && !graph.both {
                         assert!(!hit, "{spec}, {turned}");
                     }
@@ -761,7 +770,7 @@ fn reads_of_walks() {
         }
     }
     assert!(found > 10_000 && missing > 100, "{found}, {missing}");
-    assert!(elsewhere > 1000, "{elsewhere}");
+    assert!(elsewhere > 1000 && rescued > 100, "{elsewhere}, {rescued}");
 }
 
 /// An exact match on a walk has a hit if it is long enough, unless one of its starts was

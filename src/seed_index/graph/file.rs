@@ -6,7 +6,7 @@
 //! |---:|---|
 //! | 8 | Magic |
 //! | 4 | Version |
-//! | 4 | Links: 1 if all are forward and a record is a segment, 2 if they join strands and a record is a strand |
+//! | 4 | Links: 1 between segments, which are the records, 2 between strands, which are the records |
 //! | 8 | Most walks of a start that is not skipped |
 //! | 8 | Number of skipped starts |
 //! | 8 | Digest of the graph |
@@ -127,9 +127,9 @@ impl GraphSeedIndex {
     }
 
     /// Like [`read_from`](Self::read_from), requiring exactly the settings `spec` and an index
-    /// of `graph`: the same numbers, bases and links, and both strands or not. Upper or lower case, packing, and the
-    /// order and repetition of links make no difference. The limit on walks is not compared.
-    /// Look at [`max_walks`](Self::max_walks) if it matters.
+    /// of `graph`: the same numbers, bases and links, and both strands in either or in neither.
+    /// Upper or lower case, packing, and the order and repetition of links make no difference.
+    /// The limit on walks is not compared. Look at [`max_walks`](Self::max_walks) if it matters.
     ///
     /// # Errors
     /// Also returns [`ReadError::Segments`] if `graph` is not sound, before reading anything.

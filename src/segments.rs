@@ -38,12 +38,12 @@
 //! ```
 //! use bitloom::segments::Segments;
 //! let mut graph = Segments::both_strands();
-//! graph.add(2, "ACGT");
+//! graph.add(2, "ACGG");
 //! graph.add(4, "TTC");
-//! // ACGT, then GAA. So TTC is also followed by ACGT, which here is its own reverse complement.
+//! // ACGG, then GAA. From the other end this is TTC, then CCGT.
 //! graph.link(2, 5);
-//! let both = graph.skipped(5, 1)?;
-//! assert!(both.is_empty());
+//! // So each strand of a segment goes on in one way or not at all.
+//! assert!(graph.skipped(5, 1)?.is_empty());
 //! # Ok::<(), bitloom::segments::Error>(())
 //! ```
 //!
