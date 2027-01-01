@@ -37,29 +37,33 @@
 //!
 //! Each start of a segment is either complete or skipped:
 //!
-//! - **Complete:** at most `max_walks` [walks](crate::segments#walks) of [`SeedSpec::span`]
-//!   bases begin there. It has one hit for every key and strand that the settings select from
-//!   any of them, each read by itself. Walks that agree in both give one hit.
-//! - **Skipped:** more walks begin there. It has no hits at all, and
-//!   [`build`](GraphSeedIndex::build) names it.
+//! - **Complete:** at most `max_walks` [walks](crate::segments#walks) of [`SeedSpec::window`]
+//!   bases begin there. Every seed that the settings select from any of them, each read by
+//!   itself, has a hit at its own place.
+//! - **Skipped:** more walks begin there. None of them adds a hit, and
+//!   [`build`](GraphSeedIndex::build) names the start.
+//!
+//! K-mers, syncmers and masks begin where their walk does, so a skipped start has no hits at
+//! all. A minimizer can lie up to `w - 1` bases behind the start of its window, also in
+//! another segment. It has a hit as soon as one complete start leads to it.
+//!
+//! A seed has one hit, however many walks lead to it. If walks from one start give one key on
+//! different strands, these are two.
 //!
 //! **A hit tells where a seed begins, not which way it goes on.** Two seeds of a read can hit
 //! the same segment on different branches. An alignment to the graph has to settle that.
 //!
-//! The seeds are k-mers, syncmers or those of one mask, with or without a
-//! [sample](crate::sample). Minimizers also depend on the bases next to them, which differ
-//! between walks, so they give [`Error::Minimizers`].
-//!
 //! # What a lookup cannot miss
 //!
 //! Let a read have some bases in common with a walk, without a break or a difference. If no
-//! start in that part was skipped, it has a hit at its place as soon as it is this long:
+//! start in that part was skipped, it has a hit there as soon as it is this long:
 //!
 //! | Seeds | Bases |
 //! | --- | --- |
 //! | K-mers, a mask | [`SeedSpec::span`]: every start has a seed |
+//! | Minimizers | [`SeedSpec::window`], `k + w - 1` |
 //! | Closed syncmers | `2 * k - s - 1` |
-//! | Open syncmers, or any seeds with a sample | no length is enough |
+//! | Open syncmers, or any seeds with a [sample](crate::sample) | no length is enough |
 //!
 //! Canonical settings cover reads of both strands, the others only reads in the direction of
 //! the links. If [`GraphSeedIndex::skipped`] is not zero, a read without hits shows nothing
@@ -69,12 +73,12 @@
 //!
 //! Where many short segments branch in a row, the number of walks can double with every few
 //! bases. `max_walks` bounds the work and the number of hits of one start. A start inside of a
-//! segment has one walk, so only the last `span - 1` starts of each segment can be skipped.
+//! segment has one walk, so only its last [`SeedSpec::window`]` - 1` starts can be skipped.
 //!
-//! Start with 256 for seeds of up to about 32 bases, and with 4096 for masks that span twice as
-//! many. A larger limit costs little if few starts need it. If more than a few starts are
-//! skipped, raise the limit or use shorter seeds. [`Segments::skipped`] counts them for a span
-//! and a limit without building an index.
+//! Start with 256 for windows of up to about 32 bases, and with 4096 for wider ones. A larger
+//! limit costs little if few starts need it. If more than a few starts are skipped, raise the
+//! limit or use shorter windows. [`Segments::skipped`] counts them for a window and a limit
+//! without building an index.
 //!
 //! # Files
 //!
@@ -85,11 +89,14 @@
 //! have. Graphs with the same segments and links give the same file, whatever the order of the
 //! links.
 
-use super::{Query, SeedIndex, SeedIndexBuilder, SeedMethod, SeedSpec};
+use super::{Query, SeedIndex, SeedIndexBuilder, SeedSpec};
 use crate::dna::Record;
-use crate::postings::{self, Postings};
+use crate::kmer::Strand;
+use crate::postings::{self, Postings, STRANDS};
 use crate::segments::{self, Segments, Skipped, Walks};
 use core::fmt;
+use core::iter::Peekable;
+use core::slice;
 
 mod file;
 #[cfg(test)]
@@ -103,8 +110,6 @@ pub use file::ReadError;
 pub enum Error {
     /// The graph is not sound, or the limit on walks is zero.
     Segments(segments::Error),
-    /// The settings are for minimizers.
-    Minimizers,
     /// The segments or the seeds are too many, see [`postings::Error::TooLarge`].
     Postings(postings::Error),
 }
@@ -125,10 +130,6 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Segments(error) => error.fmt(f),
-            Self::Minimizers => f.write_str(
-                "minimizers depend on the bases next to them, which differ between the walks \
-                 of a graph: use k-mers, syncmers or a mask",
-            ),
             Self::Postings(error) => error.fmt(f),
         }
     }
@@ -138,9 +139,118 @@ impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Segments(error) => Some(error),
-            Self::Minimizers => None,
             Self::Postings(error) => Some(error),
         }
+    }
+}
+
+/// Places of all segments in a row, with the strand of a seed in the low two bits.
+struct Places {
+    begins: Vec<u64>,
+}
+
+impl Places {
+    fn new(graph: &Segments<'_>) -> Self {
+        let mut end = 0;
+        let begins = (0..graph.len()).map(|i| {
+            let begin = end;
+            end += graph.get(i).1.len() as u64;
+            begin
+        });
+        Self {
+            begins: begins.collect(),
+        }
+    }
+
+    fn of(&self, index: usize, start: usize, strand: Strand) -> u64 {
+        (self.begins[index] + start as u64) << 2 | strand as u64
+    }
+}
+
+/// A place and the key there.
+type Seed = (u64, u64);
+
+/// Seeds of windows that cross links.
+#[derive(Default)]
+struct Linked {
+    /// Those of the current segment, until it is known which of its starts are skipped.
+    new: Vec<Seed>,
+    seeds: Vec<Seed>,
+    /// So many of `seeds` are sorted and unique.
+    sorted: usize,
+}
+
+impl Linked {
+    /// Fewer seeds than this are not sorted on the way, except in tests.
+    const FEW: usize = if cfg!(test) { 4 } else { 1 << 16 };
+
+    fn keep(&mut self) {
+        // Most duplicates come from walks of one segment.
+        self.new.sort_unstable();
+        self.new.dedup();
+        self.seeds.append(&mut self.new);
+        // The others are dropped whenever there can be as many as seeds, which bounds both the
+        // memory and the time.
+        if self.seeds.len() > 2 * self.sorted.max(Self::FEW) {
+            self.sort();
+        }
+    }
+
+    fn sort(&mut self) {
+        self.seeds.sort_unstable();
+        self.seeds.dedup();
+        self.sorted = self.seeds.len();
+    }
+
+    fn clear(&mut self) {
+        self.seeds.clear();
+        self.sorted = 0;
+    }
+}
+
+/// Add the seeds of one segment in order and each once: those inside of it, and those of `linked`
+/// that lie in it.
+fn add_segment(
+    builder: &mut SeedIndexBuilder,
+    graph: &Segments<'_>,
+    places: &Places,
+    index: usize,
+    linked: &mut Peekable<slice::Iter<'_, Seed>>,
+    inside: &mut Vec<Seed>,
+) {
+    let (segment, record) = graph.get(index);
+    let wide = builder.spec.window() > builder.spec.span();
+    inside.clear();
+    if wide {
+        // Each window settles ties by itself, so a later one can select an earlier seed, and
+        // also one that came before.
+        let (scanner, sample) = (&mut builder.scanner, builder.spec.sampling());
+        scanner.scan(record, sample, |start, key, strand| {
+            inside.push((places.of(index, start, strand), key));
+        });
+        inside.sort_unstable();
+        inside.dedup();
+    } else {
+        // These come before all that cross the end of the segment.
+        builder.add_record(segment, record);
+    }
+    let begin = places.begins[index];
+    let mut add = |(place, key): Seed| {
+        let strand = STRANDS[place as usize & 3];
+        let start = (place >> 2) - begin;
+        builder.postings.add(segment, start as usize, key, strand);
+    };
+    for &seed in &*inside {
+        while let Some(&before) = linked.next_if(|linked| linked.0 < seed.0) {
+            add(before);
+        }
+        // At the same place there is the same seed, since all of its bases are in here.
+        linked.next_if_eq(&&seed);
+        add(seed);
+    }
+    let end = places.of(index, record.len(), Strand::Forward);
+    while let Some(&seed) = linked.next_if(|seed| seed.0 < end) {
+        add(seed);
     }
 }
 
@@ -160,41 +270,49 @@ impl GraphSeedIndex {
     /// because more than `max_walks` walks begin there.
     ///
     /// # Errors
-    /// Returns an [`Error`] if `spec` is for minimizers, if the graph has an empty segment or
-    /// a link to an unknown one, if `max_walks` is zero, or at the limits of
+    /// Returns an [`Error`] if the graph has an empty segment or a link to an unknown one, if
+    /// `max_walks` is zero, or at the limits of
     /// [`PostingsBuilder::finish`](postings::PostingsBuilder::finish).
     pub fn build(
         graph: &Segments<'_>,
         spec: &SeedSpec,
         max_walks: u32,
     ) -> Result<(Self, Vec<Skipped>), Error> {
-        if matches!(spec.method(), SeedMethod::Minimizers { .. }) {
-            return Err(Error::Minimizers);
-        }
-        let mut walks = Walks::new(graph, spec.span(), max_walks)?;
+        let mut walks = Walks::new(graph, spec.window(), max_walks)?;
+        let places = Places::new(graph);
+        // A window that is wider than its seed can select one in any other segment.
+        let wide = spec.window() > spec.span();
         let mut builder = SeedIndexBuilder::new(spec.clone());
-        let (mut found, mut skipped) = (Vec::new(), Vec::new());
+        let (mut linked, mut skipped) = (Linked::default(), Vec::new());
+        let mut left = 0;
         for i in 0..graph.len() {
-            let (segment, record) = graph.get(i);
-            builder.add_record(segment, record);
-            found.clear();
-            let over = walks.across(i, |first, text| {
-                let text = Record::Ascii(text);
-                builder
-                    .scanner
-                    .scan(text, spec.sampling(), |start, key, strand| {
-                        found.push((first + start, key, strand));
-                    });
-            });
-            if let Some(over) = over {
-                found.retain(|seed| seed.0 < over.starts.start);
-                skipped.push(over);
+            let mut known = None;
+            loop {
+                linked.new.clear();
+                let over = walks.across(i, known.as_ref(), |walk| {
+                    let text = Record::Ascii(walk.text);
+                    builder
+                        .scanner
+                        .scan(text, spec.sampling(), |start, key, strand| {
+                            let (segment, start) = walk.locate(start);
+                            linked.new.push((places.of(segment, start, strand), key));
+                        });
+                });
+                if over == known {
+                    break;
+                }
+                known = over;
             }
-            // Walks that agree in a seed give it once. On two strands it is two seeds.
-            found.sort_unstable_by_key(|&(start, key, strand)| (start, key, strand as u8));
-            found.dedup();
-            for &(start, key, strand) in &found {
-                builder.postings.add(segment, start, key, strand);
+            skipped.extend(known);
+            linked.keep();
+            if !wide || i + 1 == graph.len() {
+                linked.sort();
+                let mut seeds = linked.seeds.iter().peekable();
+                for i in left..=i {
+                    add_segment(&mut builder, graph, &places, i, &mut seeds, &mut linked.new);
+                }
+                left = i + 1;
+                linked.clear();
             }
         }
         let index = Self {
@@ -216,7 +334,7 @@ impl GraphSeedIndex {
         self.max_walks
     }
 
-    /// Number of starts that were skipped. To list them, pass the span of the seeds and
+    /// Number of starts that were skipped. To list them, pass the window of the seeds and
     /// [`max_walks`](Self::max_walks) to [`Segments::skipped`].
     pub fn skipped(&self) -> u64 {
         self.skipped

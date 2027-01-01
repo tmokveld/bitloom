@@ -155,7 +155,8 @@ impl core::error::Error for Error {}
 
 // `add` stores a strand as its number, and files contain it. A change to these numbers
 // needs a new version of the format, as a change to `scramble` does.
-const STRANDS: [Strand; 4] = [Strand::Forward, Strand::Reverse, Strand::Tie, Strand::Tie];
+pub(crate) const STRANDS: [Strand; 4] =
+    [Strand::Forward, Strand::Reverse, Strand::Tie, Strand::Tie];
 
 /// Collects seeds for [`Postings`].
 pub struct PostingsBuilder {

@@ -124,16 +124,16 @@ impl<'a> Segments<'a> {
     /// The starts from which more than `max_walks` walks of `span` bases begin, by segment. A
     /// walk that ends early counts too.
     ///
-    /// A [`GraphSeedIndex`](crate::seed_index::graph::GraphSeedIndex) with the same limit,
-    /// whose seeds have this [span](crate::seed_index::SeedSpec::span), has no hits for
-    /// exactly these starts.
+    /// A [`GraphSeedIndex`](crate::seed_index::graph::GraphSeedIndex) with the same limit skips
+    /// exactly these starts if `span` is the
+    /// [window](crate::seed_index::SeedSpec::window) of its seeds.
     ///
     /// # Errors
     /// Returns an [`Error`] if a segment is empty, if a link names an unknown one or if
     /// `max_walks` is zero.
     pub fn skipped(&self, span: usize, max_walks: u32) -> Result<Vec<Skipped>, Error> {
         let mut walks = Walks::new(self, span, max_walks)?;
-        let skipped = (0..self.len()).filter_map(|i| walks.across(i, |_, _| {}));
+        let skipped = (0..self.len()).filter_map(|i| walks.across(i, None, |_| {}));
         Ok(skipped.collect())
     }
 
@@ -209,10 +209,37 @@ pub(crate) struct Walks<'g, 'a> {
 struct Step {
     /// Links that are still to be followed.
     next: Range<usize>,
-    /// Bases on the walk behind the first segment.
+    /// The index of the segment that the walk goes to now.
+    to: usize,
+    /// Bases on the walk between the first segment and that one.
     behind: usize,
     /// How many starts of the first segment have been visited with this walk.
     done: usize,
+}
+
+/// Bases of a walk, in which as many windows begin as in its first segment.
+pub(crate) struct Stretch<'w> {
+    /// Where it begins in the first segment.
+    pub(crate) first: usize,
+    pub(crate) text: &'w [u8],
+    /// The first segment by its index, and its length.
+    index: usize,
+    len: usize,
+    steps: &'w [Step],
+}
+
+impl Stretch<'_> {
+    /// The index of the segment in which the base at `at` of the text lies, and its place there.
+    pub(crate) fn locate(&self, at: usize) -> (usize, usize) {
+        let place = self.first + at;
+        let Some(behind) = place.checked_sub(self.len) else {
+            return (self.index, place);
+        };
+        // The first step begins right behind the first segment.
+        let step = self.steps.partition_point(|step| step.behind <= behind) - 1;
+        let step = &self.steps[step];
+        (step.to, behind - step.behind)
+    }
 }
 
 impl<'g, 'a> Walks<'g, 'a> {
@@ -237,13 +264,17 @@ impl<'g, 'a> Walks<'g, 'a> {
         digest(self.graph, &self.links)
     }
 
-    /// Call `visit(start, text)` so that the windows of all `text`s, the first of which begins
-    /// at `start`, are those of all walks that leave the segment at `index`. The same window
-    /// can come again. Ignore the starts that this returns as skipped.
+    /// Call `visit` so that the windows of all texts are those of all walks that leave the
+    /// segment at `index`. The same window can come again.
+    ///
+    /// Returns the starts that are skipped. They are noticed only on the way, so windows of
+    /// them can have been visited by then. To leave these out, start again with the returned
+    /// value as `known`. That returns the same again.
     pub(crate) fn across(
         &mut self,
         index: usize,
-        mut visit: impl FnMut(usize, &[u8]),
+        known: Option<&Skipped>,
+        mut visit: impl FnMut(Stretch<'_>),
     ) -> Option<Skipped> {
         let (segment, record) = self.graph.get(index);
         let next = self.links.of(index);
@@ -260,9 +291,10 @@ impl<'g, 'a> Walks<'g, 'a> {
         append(&mut self.text, record, first..record.len());
         self.counts.fill(0);
         // The largest need without too many walks so far.
-        let mut limit = self.reach;
+        let mut limit = known.map_or(reach, |over| over.starts.start - first + reach - starts);
         self.steps.push(Step {
             next,
+            to: index,
             behind: 0,
             done: 0,
         });
@@ -273,6 +305,7 @@ impl<'g, 'a> Walks<'g, 'a> {
                 continue;
             };
             let to = self.links.to[link];
+            step.to = to;
             let record = self.graph.records[to];
             let next = self.links.of(to);
             let more = record.len().min(limit - behind);
@@ -297,12 +330,23 @@ impl<'g, 'a> Walks<'g, 'a> {
             if !goes_on || next.len() > 1 {
                 let end = within(behind);
                 if done < end {
-                    visit(first + done, &self.text[done..end + self.reach]);
+                    visit(Stretch {
+                        first: first + done,
+                        text: &self.text[done..end + reach],
+                        index,
+                        len: starts + first,
+                        steps: &self.steps,
+                    });
                     done = end;
                 }
             }
             if goes_on {
-                self.steps.push(Step { next, behind, done });
+                self.steps.push(Step {
+                    next,
+                    to,
+                    behind,
+                    done,
+                });
             }
         }
         let starts = first + within(limit)..record.len();

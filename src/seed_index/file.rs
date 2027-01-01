@@ -225,7 +225,7 @@ impl SeedSpec {
                 } else {
                     MinimizerRule::Modulo
                 };
-                Self::window(k, parameter, rule, strands == CANONICAL).map_err(|_| InvalidSpec)?
+                Self::least(k, parameter, rule, strands == CANONICAL).map_err(|_| InvalidSpec)?
             }
             (CLOSED | OPEN, FORWARD | CANONICAL) => {
                 let rule = if kind == CLOSED {

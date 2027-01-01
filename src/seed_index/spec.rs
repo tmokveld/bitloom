@@ -86,7 +86,7 @@ impl SeedSpec {
 
     /// Forward minimizers. The lengths must be valid for [`minimizer`].
     pub fn minimizers(k: usize, w: usize, rule: MinimizerRule) -> Result<Self, minimizer::Error> {
-        Self::window(k, w, rule, false)
+        Self::least(k, w, rule, false)
     }
 
     /// Canonical minimizers. The lengths must be valid for [`minimizer`].
@@ -95,10 +95,10 @@ impl SeedSpec {
         w: usize,
         rule: MinimizerRule,
     ) -> Result<Self, minimizer::Error> {
-        Self::window(k, w, rule, true)
+        Self::least(k, w, rule, true)
     }
 
-    pub(super) fn window(
+    pub(super) fn least(
         k: usize,
         w: usize,
         rule: MinimizerRule,
@@ -208,6 +208,22 @@ impl SeedSpec {
         match &self.method {
             SeedMethod::Spaced { mask, .. } => mask.span(),
             _ => self.weight(),
+        }
+    }
+
+    /// Number of bases that decide together which seed is selected. For a minimizer these are
+    /// the `k + w - 1` of a window, for all other seeds their own [`span`](Self::span).
+    ///
+    /// ```
+    /// use bitloom::seed_index::{MinimizerRule, SeedSpec};
+    /// let spec = SeedSpec::canonical_minimizers(21, 11, MinimizerRule::Modulo)?;
+    /// assert_eq!((spec.span(), spec.window()), (21, 31));
+    /// # Ok::<(), bitloom::minimizer::Error>(())
+    /// ```
+    pub fn window(&self) -> usize {
+        match self.method {
+            SeedMethod::Minimizers { k, w, .. } => k + w - 1,
+            _ => self.span(),
         }
     }
 }

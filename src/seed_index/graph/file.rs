@@ -15,7 +15,7 @@
 
 use super::GraphSeedIndex;
 use crate::postings::{self, Postings};
-use crate::seed_index::{self, SeedIndex, SeedMethod, SeedSpec};
+use crate::seed_index::{self, SeedIndex, SeedSpec};
 use crate::segments::{self, Segments};
 use core::fmt;
 use std::io::{self, Read, Write};
@@ -38,7 +38,7 @@ pub enum ReadError {
     MissingGraph,
     /// The description of the graph has an unsupported version.
     Version(u32),
-    /// The description of the graph is incomplete or invalid, or the seeds are minimizers.
+    /// The description of the graph is incomplete or invalid.
     InvalidGraph,
     /// The index was built from another graph than the one it is compared with.
     OtherGraph,
@@ -149,9 +149,6 @@ impl GraphSeedIndex {
             let head = Head::decode(&bytes)?;
             let wanted = expected.map(|expected| expected.0);
             let (spec, metadata) = SeedSpec::split(bytes, HEADER, k, wanted)?;
-            if matches!(spec.method(), SeedMethod::Minimizers { .. }) {
-                return Err(ReadError::InvalidGraph);
-            }
             if expected.is_some_and(|expected| expected.1 != head.digest) {
                 return Err(ReadError::OtherGraph);
             }

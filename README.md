@@ -222,7 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Seeds that do not depend on the bases next to them, without large gaps | Closed syncmers |
 | What two genomes or samples have in common | K-mers with a `Sample` |
 | Distant sequences with few insertions and deletions | Spaced seeds, all or with a `Sample` |
-| A [sequence graph](#sequence-graphs) | K-mers, closed syncmers or a mask. Minimizers do not work there |
+| A [sequence graph](#sequence-graphs) | The same as for records. Minimizers follow longer walks than closed syncmers, which matters where many short segments branch |
 
 ## Seed indexes
 
@@ -262,7 +262,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - **Settings** come from `SeedSpec::kmers`, `minimizers`, `syncmers` or `spaced`. Each has a `canonical_` form. A mask needs its own index. Use `.sample(Sample::one_in(n)?)` to filter the selected keys both when building and querying. `index.spec()` gives the settings back.
-- **Seed length** — `spec.weight()` (or `spec.k()`) counts encoded bases. `spec.span()` counts the input positions covered by one hit. The mask `1101` has weight 3 and span 4. For a minimizer both lengths equal the selected k-mer length.
+- **Seed length** — `spec.weight()` (or `spec.k()`) counts encoded bases. `spec.span()` counts the input positions covered by one hit. The mask `1101` has weight 3 and span 4. For a minimizer both lengths equal the selected k-mer length. `spec.window()` counts the bases that decide about a seed: `k + w - 1` for minimizers, and the span for all others.
 - **Queries** take ASCII or packed records. The callback receives the query start, key as a `u64`, strand and the indexed hits, even if there are none. Starts follow scanner order, including repeats. Forward scans report `Strand::Forward`. Reuse one query per thread. It owns a scanner and looks up keys in batches, with a fixed amount of space for keys, starts and strands.
 - **Files** use the postings format with a versioned description of the scanner before your own metadata. `read_from_checked` compares the settings before loading the tables. Both readers require a description. Use `Postings::read_from` for raw postings.
 - **Keys** use `AcgtMsb`. For direct lookups with compatible codes, use `index.postings()`. For custom selection or another encoding, build postings directly.
@@ -299,10 +299,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - **Graph:** Number the segments in increasing order. They are ASCII or packed, and not empty. Links go from the end of a segment to the begin of another or of the same one, without overlap. Cycles are fine. Links to the other strand of a segment are not supported.
-- **Seeds:** K-mers, syncmers or one mask, with or without a `Sample`. Minimizers give an error, since they depend on the bases next to them and those differ between branches.
+- **Seeds:** Any `SeedSpec`. A minimizer depends on the bases next to it, and those differ between branches. So every walk of `k + w - 1` bases selects its own, and all of them are in the index.
 - **Branches:** A hit tells where a seed begins, not which way it goes on. Settle that with an alignment.
-- **Limit:** A start with more than `max_walks` ways to go on has no hits and is named in `skipped`. Every other start has all of its seeds. Begin with 256, or with 4096 if a seed spans more than about 32 bases. `graph.skipped(span, max_walks)` counts such starts without an index.
-- **No hit, no match:** If nothing was skipped, an exact match without breaks cannot be missed from `span` bases on with k-mers or a mask, and from `2 * k - s - 1` on with closed syncmers. Open syncmers and samples promise no length. Use canonical settings for reads of both strands.
+- **Limit:** A start with more than `max_walks` ways to go on adds no hits and is named in `skipped`. From every other start, all seeds of its walks are there. Begin with 256, or with 4096 if `spec.window()` is more than about 32 bases. `graph.skipped(spec.window(), max_walks)` counts such starts without an index.
+- **No hit, no match:** If nothing was skipped, an exact match without breaks cannot be missed from `span` bases on with k-mers or a mask, from `k + w - 1` on with minimizers, and from `2 * k - s - 1` on with closed syncmers. Open syncmers and samples promise no length. Use canonical settings for reads of both strands.
 - **Files:** `read_from_checked` takes the settings and the graph, and refuses a file made with others before it loads the tables. The graph itself is not in the file.
 
 ## Postings
