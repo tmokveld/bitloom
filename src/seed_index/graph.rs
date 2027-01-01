@@ -6,8 +6,11 @@ use crate::postings::{self, Postings};
 use crate::segments::{self, Segments, Skipped, Walks};
 use core::fmt;
 
+mod file;
 #[cfg(test)]
 mod tests;
+
+pub use file::ReadError;
 
 /// Why a graph could not be indexed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +66,8 @@ pub struct GraphSeedIndex {
     seeds: SeedIndex,
     max_walks: u32,
     skipped: u64,
+    /// Of the graph, to compare it with another one after loading.
+    digest: u64,
 }
 
 impl GraphSeedIndex {
@@ -111,6 +116,7 @@ impl GraphSeedIndex {
             seeds: builder.finish()?,
             max_walks,
             skipped: skipped.iter().map(|over| over.starts.len() as u64).sum(),
+            digest: walks.digest(),
         };
         Ok((index, skipped))
     }

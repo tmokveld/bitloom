@@ -1,13 +1,16 @@
 //! Every walk of every start is spelled by recursion, and each spelling is read by itself by
 //! the reference for records. Nothing here shares work between starts or walks.
 use super::super::tests::seeds;
-use super::{Error, GraphSeedIndex};
+use super::{Error, GraphSeedIndex, ReadError};
 use crate::dna::{PackedDna, Record};
+use crate::file::Checksum;
 use crate::kmer::Strand::{self, *};
 use crate::kmer::tests::oracle::{opposite, random, record};
-use crate::postings::{Hit, MANY};
+use crate::postings::{Hit, MANY, Postings};
 use crate::sample::Sample;
-use crate::seed_index::{MinimizerRule, SeedIndexBuilder, SeedSpec, SyncmerRule::*};
+use crate::seed_index::{
+    self, MinimizerRule, SeedIndex, SeedIndexBuilder, SeedSpec, SyncmerRule::*,
+};
 use crate::segments::{self, Segments, Skipped};
 use crate::spaced::StrandPolicy::{Both, Either};
 use std::collections::{BTreeMap, BTreeSet};
@@ -285,7 +288,7 @@ fn a_record_in_pieces() {
             while at < text.len() {
                 let end = text.len().min(at + 1 + draw() % longest);
                 let number = begins.len();
-                if draw() % 2 == 0 {
+                if draw().is_multiple_of(2) {
                     graph.add(number, &text[at..end]);
                 } else {
                     graph.add(number, packed.view().slice(at..end).unwrap());
@@ -331,7 +334,7 @@ fn reads_of_walks() {
             };
             for i in 0..count {
                 graph.links.push((5 * i, 5 * ((i + 1) % count)));
-                if draw() % 3 == 0 {
+                if draw().is_multiple_of(3) {
                     graph.links.push((5 * i, 5 * (draw() % count)));
                 }
             }
@@ -451,7 +454,7 @@ fn same_graph_same_bytes() {
     let bytes = |graph: &Segments, spec: &SeedSpec| {
         let (index, skipped) = GraphSeedIndex::build(graph, spec, 3).unwrap();
         let mut bytes = Vec::new();
-        index.postings().write_to(&mut bytes, b"").unwrap();
+        index.write_to(&mut bytes, b"").unwrap();
         (bytes, skipped)
     };
     for spec in specs() {
@@ -529,4 +532,260 @@ fn numbers_increase() {
     let mut graph = Segments::new();
     graph.add(4, b"A");
     graph.add(4, b"C");
+}
+
+fn save(graph: &Segments, spec: &SeedSpec, max: u32, metadata: &[u8]) -> Vec<u8> {
+    let (index, _) = GraphSeedIndex::build(graph, spec, max).unwrap();
+    let mut bytes = Vec::new();
+    index.write_to(&mut bytes, metadata).unwrap();
+    bytes
+}
+
+/// The digest, from all bytes at once.
+fn digest(graph: &Plain) -> u64 {
+    let links: BTreeSet<_> = graph.links.iter().collect();
+    let mut bytes = Vec::new();
+    let number = |bytes: &mut Vec<u8>, n: usize| bytes.extend((n as u64).to_le_bytes());
+    number(&mut bytes, graph.texts.len());
+    number(&mut bytes, links.len());
+    for (&segment, text) in &graph.texts {
+        number(&mut bytes, segment);
+        number(&mut bytes, text.len());
+        bytes.extend(opposite(&opposite(text)));
+    }
+    for &(from, to) in links {
+        number(&mut bytes, from);
+        number(&mut bytes, to);
+    }
+    bytes.resize(bytes.len().next_multiple_of(64), 0);
+    let mut sum = Checksum::new();
+    sum.add(&bytes);
+    sum.get()
+}
+
+#[test]
+fn saved_and_loaded() {
+    let mut draw = random(31);
+    for spec in specs().into_iter().chain(long_specs()) {
+        let mut graph = small(&mut draw);
+        // Longer than what the digest takes at once.
+        let len = [3, 4095, 4096, 9000][draw() % 4];
+        graph.texts.insert(99, record(&mut draw, len, 3));
+        graph.links.push((99, *graph.texts.keys().next().unwrap()));
+        let max = 1 + draw() as u32 % 4;
+        let segments = graph.segments();
+        let (built, skipped) = GraphSeedIndex::build(&segments, &spec, max).unwrap();
+        assert_eq!(segments.digest().unwrap(), digest(&graph));
+        let packed = PackedDna::encode(&graph.texts[&99]);
+        let mut other = Segments::new();
+        other.add(99, &packed);
+        let alone = Plain {
+            texts: [(99, graph.texts[&99].clone())].into(),
+            links: Vec::new(),
+        };
+        assert_eq!(other.digest().unwrap(), digest(&alone));
+        let bytes = save(&segments, &spec, max, b"\0mine");
+        // One index follows the other.
+        let mut stream = [&bytes[..], &bytes].concat();
+        let end = stream.len();
+        stream.extend(b"rest");
+        let mut input = &stream[..];
+        for checked in [false, true] {
+            let (loaded, metadata) = if checked {
+                GraphSeedIndex::read_from_checked(&mut input, &spec, &segments).unwrap()
+            } else {
+                GraphSeedIndex::read_from(&mut input).unwrap()
+            };
+            assert_eq!(metadata, b"\0mine");
+            assert_eq!((loaded.spec(), loaded.max_walks()), (&spec, max));
+            assert_eq!(loaded.skipped(), starts(&skipped).len() as u64);
+            let mut again = Vec::new();
+            loaded.write_to(&mut again, &metadata).unwrap();
+            assert_eq!(again, bytes);
+            let mut old = Vec::new();
+            let read = record(&mut draw, 500, 1);
+            let mut query = built.query();
+            query.lookup(&read, |start, key, _, hits| old.push((start, key, hits)));
+            let mut i = 0;
+            loaded.query().lookup(&read, |start, key, _, hits| {
+                assert_eq!((start, key), (old[i].0, old[i].1));
+                assert!(hits.eq(old[i].2.clone()));
+                i += 1;
+            });
+            assert_eq!(i, old.len());
+        }
+        assert_eq!(input, &stream[end..]);
+        assert!(matches!(
+            SeedIndex::read_from(&bytes[..]),
+            Err(seed_index::ReadError::MissingSpec)
+        ));
+    }
+}
+
+/// The prefix, written by hand. The last three starts of segment 1 have two walks each.
+#[test]
+fn fixed_prefix() {
+    let graph = Plain::new(
+        &[(1, "acgtN"), (4, "GG"), (300, "T")],
+        &[(4, 300), (1, 4), (300, 300), (1, 300), (1, 4)],
+    );
+    let spec = SeedSpec::canonical_spaced("1011", Either).unwrap();
+    let bytes = save(&graph.segments(), &spec, 1, b"mine");
+    let (_, metadata) = Postings::read_from(&bytes[..]).unwrap();
+    let mut want = b"bitwalk\0\x01\0\0\0\x01\0\0\0\x01\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0".to_vec();
+    // From a program that only follows the description. A change needs a new version.
+    let pinned = 0x348d_6da5_9e95_374c;
+    assert_eq!(digest(&graph), pinned);
+    want.extend(pinned.to_le_bytes());
+    want.extend(b"bitseed\0\x01\0\0\0\x06\x02\x03\0\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x001011mine");
+    assert_eq!(metadata, want);
+}
+
+/// Every change of the graph is noticed before the tables are read, and no other way to write
+/// it down is.
+#[test]
+fn another_graph() {
+    let graph = Plain::new(
+        &[(0, "ACGTTGCA"), (1, "GGA"), (5, "GNATTACA"), (6, "T")],
+        &[(0, 1), (1, 5), (0, 5), (5, 0)],
+    );
+    let spec = SeedSpec::canonical_syncmers(5, 2, Closed).unwrap();
+    let bytes = save(&graph.segments(), &spec, 9, b"");
+    let read = |graph: &Plain, spec: &SeedSpec| {
+        let mut input = &bytes[..];
+        let result = GraphSeedIndex::read_from_checked(&mut input, spec, &graph.segments());
+        (result.map(|_| ()), input.is_empty())
+    };
+    let mut same = graph.clone();
+    same.links.reverse();
+    same.links.push((1, 5));
+    for text in same.texts.values_mut() {
+        text.make_ascii_lowercase();
+    }
+    same.texts.get_mut(&5).unwrap()[1] = b'-';
+    assert!(matches!(read(&same, &spec), (Ok(()), true)));
+
+    let mut others = Vec::new();
+    for (&segment, text) in &graph.texts {
+        for i in 0..text.len() {
+            for base in *b"ACGTN" {
+                let mut other = graph.clone();
+                other.texts.get_mut(&segment).unwrap()[i] = base;
+                others.push(other);
+            }
+        }
+        let mut longer = graph.clone();
+        longer.texts.get_mut(&segment).unwrap().push(b'A');
+        others.push(longer);
+    }
+    for i in 0..graph.links.len() {
+        let mut fewer = graph.clone();
+        let (from, to) = fewer.links.remove(i);
+        others.push(fewer.clone());
+        fewer.links.push((to, from));
+        others.push(fewer);
+    }
+    for link in [(0, 6), (6, 6), (6, 0)] {
+        let mut more = graph.clone();
+        more.links.push(link);
+        others.push(more);
+    }
+    // Another number, one segment less, and a base that moves from one to the next.
+    let mut number = graph.clone();
+    let text = number.texts.remove(&6).unwrap();
+    others.push(number.clone());
+    number.texts.insert(7, text);
+    others.push(number);
+    let mut moved = graph.clone();
+    let base = moved.texts.get_mut(&0).unwrap().pop().unwrap();
+    moved.texts.get_mut(&1).unwrap().insert(0, base);
+    others.push(moved);
+    others.retain(|other| (&other.texts, &other.links) != (&graph.texts, &graph.links));
+    assert!(others.len() > 90);
+    for other in &others {
+        assert!(matches!(
+            read(other, &spec),
+            (Err(ReadError::OtherGraph), false)
+        ));
+    }
+
+    // The settings are compared first, and the graph has to be sound.
+    let wrong = spec.clone().sample(Sample::one_in(2).unwrap());
+    for graph in [&graph, &others[0]] {
+        let (result, done) = read(graph, &wrong);
+        let Err(ReadError::Seeds(seed_index::ReadError::Mismatch { expected, found })) = result
+        else {
+            panic!("{result:?}");
+        };
+        assert_eq!(
+            (expected, found, done),
+            (wrong.clone(), spec.clone(), false)
+        );
+    }
+    let mut unsound = graph.clone();
+    unsound.links.push((0, 2));
+    let (error, _) = read(&unsound, &spec);
+    let unknown = segments::Error::UnknownSegment { from: 0, to: 2 };
+    assert!(matches!(error, Err(ReadError::Segments(e)) if e == unknown));
+}
+
+#[test]
+fn invalid_files() {
+    let graph = Plain::new(&[(0, "ACGTT"), (1, "GGA")], &[(0, 1)]);
+    let spec = SeedSpec::canonical_kmers(4).unwrap();
+    let bytes = save(&graph.segments(), &spec, 2, b"mine");
+    let (postings, metadata) = Postings::read_from(&bytes[..]).unwrap();
+    // With sound checksums, so that the description itself is checked.
+    let read = |metadata: &[u8]| {
+        let mut bytes = Vec::new();
+        postings.write_to(&mut bytes, metadata).unwrap();
+        GraphSeedIndex::read_from(&bytes[..]).map(|(index, _)| index)
+    };
+    assert_eq!(read(&metadata).unwrap().max_walks(), 2);
+    // Neither postings nor a seed index come from a graph.
+    for other in [b"", &metadata[1..], &metadata[40..], b"bitwalk!"] {
+        assert!(matches!(read(other), Err(ReadError::MissingGraph)));
+    }
+    for len in 8..40 {
+        let result = read(&metadata[..len]);
+        assert!(matches!(result, Err(ReadError::InvalidGraph)), "{len}");
+    }
+    let changed = |at: usize, new: &[u8]| {
+        let mut bytes = metadata.clone();
+        bytes[at..at + new.len()].copy_from_slice(new);
+        read(&bytes)
+    };
+    for version in [0, 2, 1 << 24] {
+        let result = changed(8, &u32::to_le_bytes(version));
+        assert!(matches!(result, Err(ReadError::Version(v)) if v == version));
+    }
+    for links in [0, 2, 1 << 16, u32::MAX] {
+        let result = changed(12, &links.to_le_bytes());
+        assert!(matches!(result, Err(ReadError::InvalidGraph)));
+    }
+    for max in [0, 1 << 32, u64::MAX] {
+        let result = changed(16, &max.to_le_bytes());
+        assert!(matches!(result, Err(ReadError::InvalidGraph)));
+    }
+    let most = changed(16, &u64::from(u32::MAX).to_le_bytes()).unwrap();
+    assert_eq!(most.max_walks(), u32::MAX);
+    let many = changed(24, &u64::MAX.to_le_bytes()).unwrap();
+    assert_eq!(many.skipped(), u64::MAX);
+    // The settings of the seeds are missing, damaged or those of minimizers.
+    use seed_index::ReadError::{InvalidSpec, MissingSpec};
+    let result = read(&metadata[..40]);
+    assert!(matches!(result, Err(ReadError::Seeds(MissingSpec))));
+    let result = changed(40 + 12, &[9]);
+    assert!(matches!(result, Err(ReadError::Seeds(InvalidSpec))));
+    let result = changed(40 + 12, &[2, 1, 4, 0, 3]);
+    assert!(matches!(result, Err(ReadError::InvalidGraph)));
+
+    for at in 0..bytes.len() {
+        let mut damaged = bytes.clone();
+        damaged[at] ^= 1 << (at % 8);
+        assert!(GraphSeedIndex::read_from(&damaged[..]).is_err(), "{at}");
+    }
+    for len in 0..bytes.len() {
+        assert!(GraphSeedIndex::read_from(&bytes[..len]).is_err(), "{len}");
+    }
 }

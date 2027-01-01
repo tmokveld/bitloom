@@ -124,25 +124,35 @@ impl SeedIndex {
         input: &mut dyn Read,
         expected: Option<&SeedSpec>,
     ) -> Result<(Self, Vec<u8>), ReadError> {
-        let (postings, (spec, metadata)) = Postings::read_with(input, |k, mut bytes| {
-            let (spec, prefix) = SeedSpec::decode(&bytes, k)?;
-            if let Some(expected) = expected
-                && expected != &spec
-            {
-                return Err(ReadError::Mismatch {
-                    expected: expected.clone(),
-                    found: spec,
-                });
-            }
-            bytes.drain(..prefix);
-            Ok((spec, bytes))
-        })?;
+        let (postings, (spec, metadata)) =
+            Postings::read_with(input, |k, bytes| SeedSpec::split(bytes, 0, k, expected))?;
         Ok((Self { spec, postings }, metadata))
     }
 }
 
 impl SeedSpec {
-    fn encode(&self) -> Vec<u8> {
+    /// Read the settings that begin at `start` of the metadata, and compare them. Returns
+    /// what follows them.
+    pub(super) fn split(
+        mut bytes: Vec<u8>,
+        start: usize,
+        k: usize,
+        expected: Option<&Self>,
+    ) -> Result<(Self, Vec<u8>), ReadError> {
+        let (spec, prefix) = Self::decode(&bytes[start..], k)?;
+        if let Some(expected) = expected
+            && expected != &spec
+        {
+            return Err(ReadError::Mismatch {
+                expected: expected.clone(),
+                found: spec,
+            });
+        }
+        bytes.drain(..start + prefix);
+        Ok((spec, bytes))
+    }
+
+    pub(super) fn encode(&self) -> Vec<u8> {
         let strand = |canonical| if canonical { CANONICAL } else { FORWARD };
         let (kind, strands, parameter) = match self.method() {
             SeedMethod::Kmers { canonical, .. } => (KMERS, strand(*canonical), 0),

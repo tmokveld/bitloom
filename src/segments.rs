@@ -36,6 +36,7 @@
 //! with the span, so an index of a graph has a limit on it.
 
 use crate::dna::Record;
+use crate::file::Checksum;
 use core::fmt;
 use core::ops::Range;
 
@@ -136,6 +137,11 @@ impl<'a> Segments<'a> {
         Ok(skipped.collect())
     }
 
+    /// What [`Walks::digest`] gives for this graph.
+    pub(crate) fn digest(&self) -> Result<u64, Error> {
+        Ok(digest(self, &Links::new(self)?))
+    }
+
     /// The number and the bases of the segment at `index`.
     pub(crate) fn get(&self, index: usize) -> (usize, Record<'a>) {
         (self.numbers[index], self.records[index])
@@ -226,6 +232,11 @@ impl<'g, 'a> Walks<'g, 'a> {
         })
     }
 
+    /// A checksum of the numbers of the segments, their bases and the links.
+    pub(crate) fn digest(&self) -> u64 {
+        digest(self.graph, &self.links)
+    }
+
     /// Call `visit(start, text)` so that the windows of all `text`s, the first of which begins
     /// at `start`, are those of all walks that leave the segment at `index`. The same window
     /// can come again. Ignore the starts that this returns as skipped.
@@ -310,4 +321,54 @@ fn append(text: &mut Vec<u8>, record: Record<'_>, range: Range<usize>) {
             part.decode(&mut text[len..]).expect("room for all bases");
         }
     }
+}
+
+/// Bytes that are added to a digest together.
+const PART: usize = 1 << 12;
+
+/// The checksum of these bytes, filled up with zeros to a multiple of 64: the number of
+/// segments and of different links, then for each segment its number, its length and its bases
+/// as uppercase ASCII with N for a break, then for each link the numbers of its segments.
+/// Numbers take 8 bytes, the low one first. Segments and links are in increasing order.
+///
+/// Files contain this. A change needs a new version of every format that does.
+fn digest(graph: &Segments<'_>, links: &Links) -> u64 {
+    let mut sum = Checksum::new();
+    let mut bytes = Vec::with_capacity(2 * PART);
+    let mut settle = |bytes: &mut Vec<u8>, least: usize| {
+        if bytes.len() >= least {
+            let whole = bytes.len() / 64 * 64;
+            sum.add(&bytes[..whole]);
+            bytes.drain(..whole);
+        }
+    };
+    let number = |n: usize| (n as u64).to_le_bytes();
+    bytes.extend(number(graph.len()));
+    bytes.extend(number(links.to.len()));
+    for i in 0..graph.len() {
+        let (segment, record) = graph.get(i);
+        bytes.extend(number(segment));
+        bytes.extend(number(record.len()));
+        for start in (0..record.len()).step_by(PART) {
+            let old = bytes.len();
+            append(&mut bytes, record, start..record.len().min(start + PART));
+            for base in &mut bytes[old..] {
+                *base = match base.to_ascii_uppercase() {
+                    base @ (b'A' | b'C' | b'G' | b'T') => base,
+                    _ => b'N',
+                };
+            }
+            settle(&mut bytes, PART);
+        }
+    }
+    for i in 0..graph.len() {
+        for &to in &links.to[links.of(i)] {
+            bytes.extend(number(graph.numbers[i]));
+            bytes.extend(number(graph.numbers[to]));
+            settle(&mut bytes, PART);
+        }
+    }
+    bytes.resize(bytes.len().next_multiple_of(64), 0);
+    settle(&mut bytes, 0);
+    sum.get()
 }
