@@ -12,9 +12,9 @@ use crate::spaced::StrandPolicy::{Both, Either};
 use crate::{minimizer, syncmer};
 use std::collections::BTreeMap;
 
-type Seeds = Vec<(usize, u64, Strand)>;
+pub(super) type Seeds = Vec<(usize, u64, Strand)>;
 
-fn seeds(spec: &SeedSpec, text: &[u8]) -> Seeds {
+pub(super) fn seeds(spec: &SeedSpec, text: &[u8]) -> Seeds {
     let k = spec.k();
     let mut seeds = Seeds::new();
     let mut add = |pos, f: Option<u64>, r: Option<u64>| {

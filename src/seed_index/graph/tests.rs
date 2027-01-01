@@ -1,0 +1,532 @@
+//! Every walk of every start is spelled by recursion, and each spelling is read by itself by
+//! the reference for records. Nothing here shares work between starts or walks.
+use super::super::tests::seeds;
+use super::{Error, GraphSeedIndex};
+use crate::dna::{PackedDna, Record};
+use crate::kmer::Strand::{self, *};
+use crate::kmer::tests::oracle::{opposite, random, record};
+use crate::postings::{Hit, MANY};
+use crate::sample::Sample;
+use crate::seed_index::{MinimizerRule, SeedIndexBuilder, SeedSpec, SyncmerRule::*};
+use crate::segments::{self, Segments, Skipped};
+use crate::spaced::StrandPolicy::{Both, Either};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A graph that owns its bases.
+#[derive(Clone, Debug, Default)]
+struct Plain {
+    texts: BTreeMap<usize, Vec<u8>>,
+    links: Vec<(usize, usize)>,
+}
+
+/// For every start that is complete its keys with their strands.
+type Expected = BTreeMap<(usize, usize), BTreeSet<(u64, u8)>>;
+
+impl Plain {
+    fn new(texts: &[(usize, &str)], links: &[(usize, usize)]) -> Self {
+        Self {
+            texts: texts.iter().map(|&(id, text)| (id, text.into())).collect(),
+            links: links.to_vec(),
+        }
+    }
+
+    fn segments(&self) -> Segments<'_> {
+        let mut graph = Segments::new();
+        for (&id, text) in &self.texts {
+            graph.add(id, text);
+        }
+        for &(from, to) in &self.links {
+            graph.link(from, to);
+        }
+        graph
+    }
+
+    fn next(&self, segment: usize) -> BTreeSet<usize> {
+        let links = self.links.iter().filter(|link| link.0 == segment);
+        links.map(|link| link.1).collect()
+    }
+
+    /// What each walk of `need` bases from a start spells, or all of it if it ends early.
+    fn walks(&self, segment: usize, start: usize, need: usize) -> Vec<Vec<u8>> {
+        let text = &self.texts[&segment][start..];
+        let next = self.next(segment);
+        if text.len() >= need || next.is_empty() {
+            return vec![text[..text.len().min(need)].to_vec()];
+        }
+        let walks = next
+            .iter()
+            .flat_map(|&to| self.walks(to, 0, need - text.len()));
+        walks.map(|rest| [text, &rest].concat()).collect()
+    }
+
+    /// The seeds of all complete starts, and the starts that are skipped.
+    fn expected(&self, spec: &SeedSpec, max: usize) -> (Expected, BTreeSet<(usize, usize)>) {
+        let (mut complete, mut skipped) = (Expected::new(), BTreeSet::new());
+        for (&segment, text) in &self.texts {
+            for start in 0..text.len() {
+                let walks = self.walks(segment, start, spec.span());
+                if walks.len() > max {
+                    skipped.insert((segment, start));
+                    continue;
+                }
+                let found = walks.iter().flat_map(|walk| seeds(spec, walk));
+                let found = found.map(|(at, key, strand)| {
+                    assert_eq!(at, 0);
+                    (key, strand as u8)
+                });
+                complete.insert((segment, start), found.collect());
+            }
+        }
+        (complete, skipped)
+    }
+}
+
+fn hit(record: usize, start: usize, strand: Strand) -> Hit {
+    Hit {
+        record,
+        start,
+        strand,
+    }
+}
+
+fn starts(skipped: &[Skipped]) -> Vec<(usize, usize)> {
+    let starts = skipped
+        .iter()
+        .map(|s| (s.segment, s.starts.clone()))
+        .inspect(|s| assert!(!s.1.is_empty()));
+    starts
+        .flat_map(|(segment, starts)| starts.map(move |start| (segment, start)))
+        .collect()
+}
+
+/// Compare all hits of every start.
+fn check(graph: &Plain, spec: &SeedSpec, max: u32) {
+    let (complete, skipped) = graph.expected(spec, max as usize);
+    let segments = graph.segments();
+    let (index, named) = GraphSeedIndex::build(&segments, spec, max).unwrap();
+    let case = || format!("{spec}, {max}: {graph:?}");
+    assert!(starts(&named).iter().eq(&skipped), "{}", case());
+    assert_eq!(index.skipped(), skipped.len() as u64);
+    assert_eq!(segments.skipped(spec.span(), max).unwrap(), named);
+    assert_eq!((index.spec(), index.max_walks()), (spec, max));
+    let mut keys = BTreeMap::<u64, Vec<Hit>>::new();
+    for (&(segment, start), found) in &complete {
+        for &(key, strand) in found {
+            let strand = [Forward, Reverse, Tie][strand as usize];
+            keys.entry(key)
+                .or_default()
+                .push(hit(segment, start, strand));
+        }
+    }
+    for (&key, hits) in &keys {
+        let found: Vec<_> = index.postings().lookup(key).collect();
+        assert_eq!(&found, hits, "key {key}, {}", case());
+    }
+    let count: usize = keys.values().map(Vec::len).sum();
+    assert_eq!(index.postings().len(), count, "{}", case());
+}
+
+fn specs() -> Vec<SeedSpec> {
+    let mut specs = vec![
+        SeedSpec::kmers(1).unwrap(),
+        SeedSpec::kmers(5).unwrap(),
+        SeedSpec::canonical_kmers(3).unwrap(),
+        SeedSpec::canonical_kmers(4).unwrap(),
+        SeedSpec::spaced("1101").unwrap(),
+        SeedSpec::spaced("01*10").unwrap(),
+        SeedSpec::canonical_spaced("1101", Both).unwrap(),
+        SeedSpec::canonical_spaced("0110", Both).unwrap(),
+        SeedSpec::canonical_spaced("1101", Either).unwrap(),
+        SeedSpec::canonical_spaced("100", Either).unwrap(),
+    ];
+    for (k, s, rule) in [(5, 2, Closed), (7, 4, Closed), (6, 2, Open), (7, 3, Open)] {
+        specs.push(SeedSpec::syncmers(k, s, rule).unwrap());
+        specs.push(SeedSpec::canonical_syncmers(k, s, rule).unwrap());
+    }
+    let half = Sample::one_in(2).unwrap();
+    let sampled: Vec<_> = specs.iter().map(|spec| spec.clone().sample(half)).collect();
+    specs.extend(sampled);
+    specs
+}
+
+/// Both walks have the same key at the same start, on different strands.
+#[test]
+fn both_strands_of_a_key() {
+    let graph = Plain::new(&[(0, "A"), (1, "AT"), (2, "TT")], &[(0, 1), (0, 2)]);
+    let spec = SeedSpec::canonical_kmers(3).unwrap();
+    let (complete, skipped) = graph.expected(&spec, 2);
+    let aat = 0b00_00_11;
+    assert_eq!(complete[&(0, 0)], [(aat, 0), (aat, 1)].into());
+    assert!(skipped.is_empty());
+    let (index, _) = GraphSeedIndex::build(&graph.segments(), &spec, 2).unwrap();
+    let hits: Vec<_> = index.postings().lookup(aat).collect();
+    assert_eq!(hits, [hit(0, 0, Forward), hit(0, 0, Reverse)]);
+}
+
+/// Few segments, most of them short, with cycles, loops, dead ends and breaks.
+fn small(draw: &mut impl FnMut() -> usize) -> Plain {
+    let count = 1 + draw() % 7;
+    let texts = (0..count).map(|i| {
+        let len = [1, 1, 1, 2, 3, 4, 9][draw() % 7];
+        let bases: &[u8] = [&b"ACGTacgtACGTN"[..], b"AT", b"ACGT"][draw() % 3];
+        let text = (0..len).map(|_| bases[draw() % bases.len()]).collect();
+        (3 * i + draw() % 3, text)
+    });
+    let texts: BTreeMap<_, _> = texts.collect();
+    let numbers: Vec<_> = texts.keys().copied().collect();
+    let links = (0..draw() % (2 * count)).map(|_| {
+        let mut number = || numbers[draw() % count];
+        (number(), number())
+    });
+    Plain {
+        links: links.collect(),
+        texts,
+    }
+}
+
+#[test]
+fn small_graphs() {
+    let mut draw = random(81);
+    let specs = specs();
+    for _ in 0..300 {
+        let graph = small(&mut draw);
+        for spec in &specs {
+            check(&graph, spec, [1, 2, 3, 5, 1000][draw() % 5]);
+        }
+    }
+}
+
+/// The random graphs have what they are meant to have.
+#[test]
+fn small_graphs_are_diverse() {
+    let mut draw = random(81);
+    let gapped = SeedSpec::canonical_spaced("1101", Both).unwrap();
+    let names = [
+        "loop",
+        "cycle",
+        "one base",
+        "dead end",
+        "equal walks",
+        "N at a link",
+        "N skipped",
+        "both strands",
+        "three segments",
+        "at the limit",
+        "over it",
+    ];
+    let mut seen = [0; 11];
+    for _ in 0..300 {
+        let graph = small(&mut draw);
+        let loops = graph.links.iter().filter(|(from, to)| from == to).count();
+        let back = graph.links.iter().filter(|(from, to)| from > to).count();
+        seen[0] += loops;
+        seen[1] += back;
+        let (complete, _) = graph.expected(&gapped, 1000);
+        for (&segment, text) in &graph.texts {
+            let next = graph.next(segment);
+            seen[2] += usize::from(text.len() == 1);
+            seen[3] += usize::from(next.is_empty());
+            seen[5] += usize::from(!next.is_empty() && text.last() == Some(&b'N'));
+            for start in text.len().saturating_sub(3)..text.len() {
+                let walks = graph.walks(segment, start, 4);
+                let different: BTreeSet<_> = walks.iter().collect();
+                let found = &complete[&(segment, start)];
+                let keys: BTreeSet<_> = found.iter().map(|seed| seed.0).collect();
+                seen[4] += walks.len() - different.len();
+                seen[6] += usize::from(
+                    !found.is_empty() && walks.iter().any(|walk| walk.get(2) == Some(&b'N')),
+                );
+                seen[7] += found.len() - keys.len();
+                let short = |to: &usize| graph.texts[to].len() == 1 && !graph.next(*to).is_empty();
+                seen[8] += usize::from(text.len() == 1 && next.iter().any(short));
+                seen[9] += usize::from([2, 3, 5].contains(&walks.len()));
+                seen[10] += usize::from([2, 3, 4, 6].contains(&walks.len()));
+            }
+        }
+    }
+    for (name, seen) in names.into_iter().zip(seen) {
+        assert!(seen >= 10, "{name}: {seen}");
+    }
+}
+
+/// Seeds of the lengths that are used in practice, and around the widths of the scanners.
+fn long_specs() -> Vec<SeedSpec> {
+    let wide = ["1", &"0".repeat(70), "1101", &"0".repeat(9)].concat();
+    let mut specs = vec![
+        SeedSpec::kmers(31).unwrap(),
+        SeedSpec::kmers(32).unwrap(),
+        SeedSpec::canonical_kmers(32).unwrap(),
+        SeedSpec::canonical_kmers(15).unwrap(),
+        SeedSpec::syncmers(15, 9, Open).unwrap(),
+        SeedSpec::canonical_syncmers(21, 11, Closed).unwrap(),
+        SeedSpec::canonical_syncmers(31, 15, Open).unwrap(),
+        SeedSpec::canonical_syncmers(8, 7, Closed).unwrap(),
+        SeedSpec::spaced("110100110010101111").unwrap(),
+        SeedSpec::canonical_spaced("110100110010101111", Both).unwrap(),
+        SeedSpec::canonical_spaced("110100110010101111", Either).unwrap(),
+        SeedSpec::canonical_spaced(&wide, Either).unwrap(),
+    ];
+    let third = Sample::one_in(3).unwrap();
+    specs.push(SeedSpec::canonical_kmers(21).unwrap().sample(third));
+    specs
+}
+
+/// Segments in a row have the seeds of the whole record, at the same places.
+#[test]
+fn a_record_in_pieces() {
+    let mut draw = random(4);
+    for spec in specs().into_iter().chain(long_specs()) {
+        for longest in [1, 3, 20, 90, 700] {
+            let breaks = [0, 2][draw() % 2];
+            let text = record(&mut draw, 900, breaks);
+            let packed = PackedDna::encode(&text);
+            let mut graph = Segments::new();
+            let (mut begins, mut at) = (Vec::new(), 0);
+            while at < text.len() {
+                let end = text.len().min(at + 1 + draw() % longest);
+                let number = begins.len();
+                if draw() % 2 == 0 {
+                    graph.add(number, &text[at..end]);
+                } else {
+                    graph.add(number, packed.view().slice(at..end).unwrap());
+                }
+                if number > 0 {
+                    graph.link(number - 1, number);
+                }
+                begins.push(at);
+                at = end;
+            }
+            let (pieces, skipped) = GraphSeedIndex::build(&graph, &spec, 1).unwrap();
+            assert!(skipped.is_empty());
+            let mut builder = SeedIndexBuilder::new(spec.clone());
+            builder.add(0, &text);
+            let whole = builder.finish().unwrap();
+            assert_eq!(pieces.postings().len(), whole.postings().len(), "{spec}");
+            for (_, key, _) in seeds(&spec, &text) {
+                let hits = pieces.postings().lookup(key);
+                let hits = hits.map(|h| hit(0, begins[h.record] + h.start, h.strand));
+                assert!(hits.eq(whole.postings().lookup(key)), "{spec}, {longest}");
+            }
+        }
+    }
+}
+
+/// A read of a walk finds the place of each of its seeds, and so does its other strand with
+/// canonical seeds.
+#[test]
+fn reads_of_walks() {
+    let mut draw = random(77);
+    let (mut found, mut missing) = (0, 0);
+    for spec in specs().into_iter().chain(long_specs()) {
+        for round in 0..12 {
+            // Every segment goes on, so that walks can be long, and at most two ways.
+            let count = 2 + draw() % 30;
+            let texts = (0..count).map(|i| {
+                let len = 1 + draw() % [2, 12, 50][round % 3];
+                (5 * i, record(&mut draw, len, round % 2))
+            });
+            let mut graph = Plain {
+                texts: texts.collect(),
+                links: Vec::new(),
+            };
+            for i in 0..count {
+                graph.links.push((5 * i, 5 * ((i + 1) % count)));
+                if draw() % 3 == 0 {
+                    graph.links.push((5 * i, 5 * (draw() % count)));
+                }
+            }
+            let segments = graph.segments();
+            let (index, skipped) = GraphSeedIndex::build(&segments, &spec, 40).unwrap();
+            let skipped: BTreeSet<_> = starts(&skipped).into_iter().collect();
+            let (mut read, mut places, mut segment) = (Vec::new(), Vec::new(), 0);
+            while read.len() < 2 * MANY + 50 {
+                let text = &graph.texts[&segment];
+                read.extend(text);
+                places.extend((0..text.len()).map(|start| (segment, start)));
+                let next: Vec<_> = graph.next(segment).into_iter().collect();
+                segment = next[draw() % next.len()];
+            }
+            let mut query = index.query();
+            let mut follow = |read: &[u8], turned: bool| {
+                let expected = seeds(&spec, read);
+                let mut calls = 0;
+                query.lookup(read, |start, key, strand, mut hits| {
+                    assert_eq!((start, key, strand), expected[calls]);
+                    calls += 1;
+                    let (at, strand) = match (turned, strand) {
+                        (false, strand) => (start, strand),
+                        (true, Forward) => (read.len() - start - spec.span(), Reverse),
+                        (true, Reverse) => (read.len() - start - spec.span(), Forward),
+                        (true, Tie) => (read.len() - start - spec.span(), Tie),
+                    };
+                    let (segment, start) = places[at];
+                    let hit = hits.any(|h| h == self::hit(segment, start, strand));
+                    assert_eq!(hit, !skipped.contains(&(segment, start)), "{spec}");
+                    found += usize::from(hit);
+                    missing += usize::from(!hit);
+                });
+                assert_eq!(calls, expected.len());
+            };
+            follow(&read, false);
+            if spec.to_string().starts_with("canonical") {
+                follow(&opposite(&read), true);
+            }
+        }
+    }
+    assert!(found > 10_000 && missing > 100, "{found}, {missing}");
+}
+
+/// The first two starts of segment 0 have 2 walks of six bases, the others 10.
+#[test]
+fn exactly_at_the_limit() {
+    let mut graph = Plain::new(
+        &[(0, "ACGT"), (1, "GG"), (2, "TC"), (9, "A")],
+        &[(0, 1), (0, 2), (2, 9), (1, 9)],
+    );
+    for i in 0..5 {
+        graph.texts.insert(10 + i, b"C".repeat(1 + i));
+        graph.links.push((9, 10 + i));
+    }
+    for (max, first) in [(1, 0), (2, 2), (9, 2), (10, 4)] {
+        let mut skipped = graph.segments().skipped(6, max).unwrap();
+        skipped.retain(|s| s.segment == 0);
+        let want = (first < 4).then_some(Skipped {
+            segment: 0,
+            starts: first..4,
+        });
+        assert_eq!(skipped, Vec::from_iter(want));
+    }
+    for spec in specs() {
+        for max in 1..12 {
+            check(&graph, &spec, max);
+        }
+    }
+}
+
+/// Links between all segments give four times as many walks for every base. That takes
+/// little time, since starts over the limit are given up early.
+#[test]
+fn too_many_walks_end_early() {
+    let texts = ["A", "C", "G", "T"].into_iter().enumerate();
+    let graph = Plain {
+        texts: texts.map(|(i, text)| (i, text.into())).collect(),
+        links: (0..16).map(|i| (i / 4, i % 4)).collect(),
+    };
+    for (k, max, over) in [(4, 64, false), (4, 63, true), (32, 1 << 12, true)] {
+        let spec = SeedSpec::kmers(k).unwrap();
+        let (index, skipped) = GraphSeedIndex::build(&graph.segments(), &spec, max).unwrap();
+        assert_eq!(index.skipped(), if over { 4 } else { 0 });
+        let all = (0..4).map(|segment| (segment, 0));
+        assert!(starts(&skipped).into_iter().eq(all.filter(|_| over)));
+        assert_eq!(index.postings().len(), if over { 0 } else { 256 });
+    }
+}
+
+/// A walk of thousands of steps, which would not fit the call stack.
+#[test]
+fn wide_masks() {
+    let mask = ["1", &"0".repeat(20_000), "1"].concat();
+    for spec in [
+        SeedSpec::spaced(&mask).unwrap(),
+        SeedSpec::canonical_spaced(&mask, Both).unwrap(),
+    ] {
+        let graph = Plain::new(&[(3, "a")], &[(3, 3)]);
+        let (index, skipped) = GraphSeedIndex::build(&graph.segments(), &spec, 1).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(index.postings().lookup(0).next(), Some(hit(3, 0, Forward)));
+        assert_eq!(index.postings().len(), 1);
+        // All walks end before they have as many bases.
+        let graph = Plain::new(&[(0, "ACG"), (1, "T"), (2, "GG")], &[(0, 1), (0, 2)]);
+        let (index, skipped) = GraphSeedIndex::build(&graph.segments(), &spec, 2).unwrap();
+        assert!(index.postings().is_empty() && skipped.is_empty());
+        let skipped = graph.segments().skipped(spec.span(), 1).unwrap();
+        assert_eq!(starts(&skipped), [(0, 0), (0, 1), (0, 2)]);
+    }
+}
+
+/// Neither the order of the links nor how the bases are stored makes a difference.
+#[test]
+fn same_graph_same_bytes() {
+    let mut draw = random(5);
+    let bytes = |graph: &Segments, spec: &SeedSpec| {
+        let (index, skipped) = GraphSeedIndex::build(graph, spec, 3).unwrap();
+        let mut bytes = Vec::new();
+        index.postings().write_to(&mut bytes, b"").unwrap();
+        (bytes, skipped)
+    };
+    for spec in specs() {
+        let mut graph = small(&mut draw);
+        for text in graph.texts.values_mut() {
+            text.retain(|base| *base != b'N');
+            text.push(b'c');
+        }
+        let want = bytes(&graph.segments(), &spec);
+        let packed: Vec<_> = graph.texts.values().map(|t| PackedDna::encode(t)).collect();
+        for kind in 0..3 {
+            let mut other = Segments::new();
+            let (mut links, mut left) = (Vec::new(), graph.links.clone());
+            while !left.is_empty() {
+                let link = left.swap_remove(draw() % left.len());
+                links.extend(vec![link; 1 + draw() % 3]);
+            }
+            // Links can come before their segments.
+            links.iter().for_each(|&(from, to)| other.link(from, to));
+            for ((&id, text), packed) in graph.texts.iter().zip(&packed) {
+                match kind {
+                    0 => other.add(id, text),
+                    1 => other.add(id, Record::Trusted(text)),
+                    _ => other.add(id, packed),
+                }
+            }
+            assert_eq!(bytes(&other, &spec), want);
+        }
+    }
+}
+
+#[test]
+fn errors() {
+    let spec = SeedSpec::canonical_kmers(3).unwrap();
+    let build = |graph: &Plain, max| {
+        let segments = graph.segments();
+        let error = GraphSeedIndex::build(&segments, &spec, max).unwrap_err();
+        let Error::Segments(inner) = error else {
+            panic!("{error}");
+        };
+        assert_eq!(segments.skipped(3, max).unwrap_err(), inner);
+        inner
+    };
+    let sound = Plain::new(&[(2, "ACGT"), (7, "A")], &[(2, 7)]);
+    assert_eq!(build(&sound, 0), segments::Error::NoWalks);
+    for (from, to) in [(2, 3), (3, 2), (0, 1), (7, 8)] {
+        let mut graph = sound.clone();
+        graph.links.push((from, to));
+        let error = build(&graph, 1);
+        assert_eq!(error, segments::Error::UnknownSegment { from, to });
+    }
+    let mut graph = sound.clone();
+    graph.texts.insert(5, Vec::new());
+    let error = build(&graph, 1);
+    assert_eq!(error, segments::Error::EmptySegment { segment: 5 });
+    for spec in [
+        SeedSpec::minimizers(3, 2, MinimizerRule::Standard).unwrap(),
+        SeedSpec::canonical_minimizers(3, 1, MinimizerRule::Modulo).unwrap(),
+    ] {
+        let error = GraphSeedIndex::build(&sound.segments(), &spec, 1).unwrap_err();
+        assert_eq!(error, Error::Minimizers);
+        assert!(
+            error
+                .to_string()
+                .contains("depend on the bases next to them")
+        );
+    }
+    let (index, skipped) = GraphSeedIndex::build(&Segments::new(), &spec, 1).unwrap();
+    assert!(index.postings().is_empty() && skipped.is_empty());
+}
+
+#[test]
+#[should_panic(expected = "the segments are not in order")]
+fn numbers_increase() {
+    let mut graph = Segments::new();
+    graph.add(4, b"A");
+    graph.add(4, b"C");
+}

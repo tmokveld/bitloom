@@ -26,6 +26,7 @@ pub mod postings;
 mod records;
 pub mod sample;
 pub mod seed_index;
+pub mod segments;
 mod select;
 pub mod spaced;
 mod suffix;

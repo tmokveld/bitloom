@@ -1,0 +1,313 @@
+//! Sequences that continue into each other, as in a sequence graph.
+//!
+//! [`Segments`] borrows the sequences, as ASCII or packed, and keeps the links between them.
+//! [`GraphSeedIndex`](crate::seed_index::graph::GraphSeedIndex) indexes the seeds of such a
+//! graph.
+//!
+//! ```
+//! use bitloom::segments::Segments;
+//! // A base that differs: ACGT, then C or T, then GGA.
+//! let mut graph = Segments::new();
+//! for (number, text) in ["ACGT", "C", "T", "GGA"].into_iter().enumerate() {
+//!     graph.add(number, text);
+//! }
+//! for (from, to) in [(0, 1), (0, 2), (1, 3), (2, 3)] {
+//!     graph.link(from, to);
+//! }
+//! // From the last four starts of segment 0, two walks have five bases.
+//! assert_eq!(graph.skipped(5, 2)?, []);
+//! let skipped = graph.skipped(5, 1)?;
+//! assert_eq!((skipped[0].segment, skipped[0].starts.clone()), (0, 0..4));
+//! # Ok::<(), bitloom::segments::Error>(())
+//! ```
+//!
+//! # Links
+//!
+//! A link joins the end of one segment to the begin of another or of the same one, and no
+//! bases overlap there. Both are read forward: there is no link to the other strand of a
+//! segment. Cycles are allowed. The order of the links and whether some are repeated makes no
+//! difference.
+//!
+//! # Walks
+//!
+//! A walk begins at a base and follows links until it has a certain number of bases, its
+//! span, or until no link goes on. Two walks are different if they visit different segments,
+//! even if they spell the same. The number of walks from one start can grow exponentially
+//! with the span, so an index of a graph has a limit on it.
+
+use crate::dna::Record;
+use core::fmt;
+use core::ops::Range;
+
+/// What is wrong with a graph, or with the number of walks that is allowed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Error {
+    /// A segment has no bases.
+    EmptySegment { segment: usize },
+    /// A link names a number that no segment has.
+    UnknownSegment { from: usize, to: usize },
+    /// The limit on walks is zero, but every start has at least one.
+    NoWalks,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptySegment { segment } => write!(f, "segment {segment} is empty"),
+            Self::UnknownSegment { from, to } => {
+                write!(f, "the link from {from} to {to} names an unknown segment")
+            }
+            Self::NoWalks => f.write_str("every start has a walk, so the limit cannot be 0"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// Starts of one segment that have more walks than the limit allows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Skipped {
+    /// Number of the segment.
+    pub segment: usize,
+    /// These starts. There is at least one, and they reach to the end of the segment: a later
+    /// start needs more bases from other segments, so it never has fewer walks.
+    pub starts: Range<usize>,
+}
+
+/// Numbered sequences and the links between them. See the [module](self).
+#[derive(Clone, Debug, Default)]
+pub struct Segments<'a> {
+    numbers: Vec<usize>,
+    records: Vec<Record<'a>>,
+    links: Vec<(usize, usize)>,
+}
+
+impl<'a> Segments<'a> {
+    /// A graph without segments.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add the next segment, ASCII or packed. It needs at least one base, which is checked
+    /// when the graph is used.
+    ///
+    /// # Panics
+    /// The numbers must strictly increase. Some can be missing.
+    pub fn add(&mut self, number: usize, sequence: impl Into<Record<'a>>) {
+        assert!(
+            self.numbers.last().is_none_or(|&last| last < number),
+            "the segments are not in order"
+        );
+        self.numbers.push(number);
+        self.records.push(sequence.into());
+    }
+
+    /// Let the first base of segment `to` follow the last base of segment `from`. Links can
+    /// come in any order, also before their segments. Whether these exist is checked when the
+    /// graph is used.
+    pub fn link(&mut self, from: usize, to: usize) {
+        self.links.push((from, to));
+    }
+
+    /// Number of segments.
+    pub fn len(&self) -> usize {
+        self.numbers.len()
+    }
+
+    /// Whether there are no segments.
+    pub fn is_empty(&self) -> bool {
+        self.numbers.is_empty()
+    }
+
+    /// The starts from which more than `max_walks` walks of `span` bases begin, by segment. A
+    /// walk that ends early counts too.
+    ///
+    /// A [`GraphSeedIndex`](crate::seed_index::graph::GraphSeedIndex) with the same limit,
+    /// whose seeds have this [span](crate::seed_index::SeedSpec::span), has no hits for
+    /// exactly these starts.
+    ///
+    /// # Errors
+    /// Returns an [`Error`] if a segment is empty, if a link names an unknown one or if
+    /// `max_walks` is zero.
+    pub fn skipped(&self, span: usize, max_walks: u32) -> Result<Vec<Skipped>, Error> {
+        let mut walks = Walks::new(self, span, max_walks)?;
+        let skipped = (0..self.len()).filter_map(|i| walks.across(i, |_, _| {}));
+        Ok(skipped.collect())
+    }
+
+    /// The number and the bases of the segment at `index`.
+    pub(crate) fn get(&self, index: usize) -> (usize, Record<'a>) {
+        (self.numbers[index], self.records[index])
+    }
+}
+
+/// For the index of every segment those of its successors, each once and in order.
+struct Links {
+    begins: Vec<usize>,
+    to: Vec<usize>,
+}
+
+impl Links {
+    fn new(graph: &Segments<'_>) -> Result<Self, Error> {
+        if let Some(i) = graph.records.iter().position(Record::is_empty) {
+            let segment = graph.numbers[i];
+            return Err(Error::EmptySegment { segment });
+        }
+        let index = |number| graph.numbers.binary_search(&number).ok();
+        let pairs = graph.links.iter().map(|&(from, to)| {
+            let pair = index(from).zip(index(to));
+            pair.ok_or(Error::UnknownSegment { from, to })
+        });
+        let mut pairs = pairs.collect::<Result<Vec<_>, _>>()?;
+        pairs.sort_unstable();
+        pairs.dedup();
+        let mut begins = vec![0; graph.len() + 1];
+        for &(from, _) in &pairs {
+            begins[from + 1] += 1;
+        }
+        for i in 0..graph.len() {
+            begins[i + 1] += begins[i];
+        }
+        let to = pairs.into_iter().map(|(_, to)| to).collect();
+        Ok(Self { begins, to })
+    }
+
+    /// Where the successors of a segment are in `to`.
+    fn of(&self, index: usize) -> Range<usize> {
+        self.begins[index]..self.begins[index + 1]
+    }
+}
+
+/// Follows the walks that leave a segment, in a time that the limit bounds.
+///
+/// For a start that needs `n` bases from other segments, call `n` its need. Every walk for
+/// one need goes on to at least one for the next, or ends early for both. So the number of
+/// walks never decreases with the need, and once it is over the limit for one of them, larger
+/// ones need not be followed at all.
+pub(crate) struct Walks<'g, 'a> {
+    graph: &'g Segments<'a>,
+    links: Links,
+    /// Span less one: the largest need, and the most starts in a segment that have one.
+    reach: usize,
+    max: u64,
+    /// Walks for each need, up to one more than `max`.
+    counts: Vec<u64>,
+    /// The end of the first segment, then the bases behind it on the current walk.
+    text: Vec<u8>,
+    /// Where the current walk can go on. Not the call stack, since the span of a mask has no
+    /// limit and a segment can be a single base.
+    steps: Vec<Step>,
+}
+
+struct Step {
+    /// Links that are still to be followed.
+    next: Range<usize>,
+    /// Bases on the walk behind the first segment.
+    behind: usize,
+    /// How many starts of the first segment have been visited with this walk.
+    done: usize,
+}
+
+impl<'g, 'a> Walks<'g, 'a> {
+    pub(crate) fn new(graph: &'g Segments<'a>, span: usize, max_walks: u32) -> Result<Self, Error> {
+        if max_walks == 0 {
+            return Err(Error::NoWalks);
+        }
+        let reach = span.saturating_sub(1);
+        Ok(Self {
+            graph,
+            links: Links::new(graph)?,
+            reach,
+            max: max_walks.into(),
+            counts: vec![0; reach + 1],
+            text: Vec::new(),
+            steps: Vec::new(),
+        })
+    }
+
+    /// Call `visit(start, text)` so that the windows of all `text`s, the first of which begins
+    /// at `start`, are those of all walks that leave the segment at `index`. The same window
+    /// can come again. Ignore the starts that this returns as skipped.
+    pub(crate) fn across(
+        &mut self,
+        index: usize,
+        mut visit: impl FnMut(usize, &[u8]),
+    ) -> Option<Skipped> {
+        let (segment, record) = self.graph.get(index);
+        let next = self.links.of(index);
+        if next.is_empty() || self.reach == 0 {
+            return None;
+        }
+        // These starts can need bases from other segments.
+        let starts = record.len().min(self.reach);
+        let first = record.len() - starts;
+        // Of them, so many need at most `need` bases.
+        let reach = self.reach;
+        let within = |need: usize| (starts + need).saturating_sub(reach);
+        self.text.clear();
+        append(&mut self.text, record, first..record.len());
+        self.counts.fill(0);
+        // The largest need without too many walks so far.
+        let mut limit = self.reach;
+        self.steps.push(Step {
+            next,
+            behind: 0,
+            done: 0,
+        });
+        while let Some(step) = self.steps.last_mut() {
+            let (behind, mut done) = (step.behind, step.done);
+            let Some(link) = step.next.next().filter(|_| behind < limit) else {
+                self.steps.pop();
+                continue;
+            };
+            let to = self.links.to[link];
+            let record = self.graph.records[to];
+            let next = self.links.of(to);
+            let more = record.len().min(limit - behind);
+            self.text.truncate(starts + behind);
+            append(&mut self.text, record, 0..more);
+            // This step completes a walk for each of these needs.
+            let last = if next.is_empty() {
+                limit
+            } else {
+                behind + more
+            };
+            for need in behind + 1..=last {
+                self.counts[need] += 1;
+                if self.counts[need] > self.max {
+                    limit = need - 1;
+                    break;
+                }
+            }
+            let behind = (behind + more).min(limit);
+            let goes_on = behind < limit && !next.is_empty();
+            // While there is only one way on, wait and visit more starts together.
+            if !goes_on || next.len() > 1 {
+                let end = within(behind);
+                if done < end {
+                    visit(first + done, &self.text[done..end + self.reach]);
+                    done = end;
+                }
+            }
+            if goes_on {
+                self.steps.push(Step { next, behind, done });
+            }
+        }
+        let starts = first + within(limit)..record.len();
+        (!starts.is_empty()).then_some(Skipped { segment, starts })
+    }
+}
+
+/// Append some bases of a record as ASCII.
+fn append(text: &mut Vec<u8>, record: Record<'_>, range: Range<usize>) {
+    match record {
+        Record::Ascii(bases) | Record::Trusted(bases) => text.extend_from_slice(&bases[range]),
+        Record::Packed(view) => {
+            let len = text.len();
+            text.resize(len + range.len(), 0);
+            let part = view.slice(range).expect("a part of the record");
+            part.decode(&mut text[len..]).expect("room for all bases");
+        }
+    }
+}

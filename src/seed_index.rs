@@ -57,6 +57,7 @@ use crate::postings::{self, Hits, MANY, Postings, PostingsBuilder};
 use scan::Scanner;
 
 mod file;
+pub mod graph;
 mod scan;
 mod spec;
 #[cfg(test)]
