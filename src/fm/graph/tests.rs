@@ -10,6 +10,8 @@ use crate::seed_index::graph::tests::{Plain, small, small_with_both, spell};
 use crate::segments;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod others;
+
 type Places = BTreeSet<(usize, usize)>;
 
 /// What the walks from a start spell.
@@ -490,29 +492,31 @@ fn checked_in_the_graph() {
 /// Where a pattern begins. There can be too many walks to spell them all, so this keeps for
 /// each length all places from which a walk spells the end of the pattern.
 fn walk_sets(graph: &Plain, pattern: &[u8]) -> Places {
-    let mut next = None;
-    for &base in pattern.iter().rev() {
+    let links = graph.all_links();
+    let next = |segment| links.range((segment, 0)..=(segment, usize::MAX));
+    let texts: Vec<_> = graph
+        .numbers()
+        .into_iter()
+        .map(|n| (n, graph.text(n)))
+        .collect();
+    let mut behind: Option<Places> = None;
+    for &last in pattern.iter().rev() {
         let mut now = Places::new();
-        for segment in graph.numbers() {
-            let text = graph.text(segment);
-            for start in (0..text.len()).filter(|&start| code(text[start]).is_some()) {
-                let goes_on = next.as_ref().is_none_or(|next: &Places| {
-                    let links = graph
-                        .all_links()
-                        .into_iter()
-                        .filter(|link| link.0 == segment);
-                    next.contains(&(segment, start + 1))
+        for (segment, text) in &texts {
+            for (start, &base) in text.iter().enumerate() {
+                let goes_on = behind.as_ref().is_none_or(|behind| {
+                    behind.contains(&(*segment, start + 1))
                         || start + 1 == text.len()
-                            && links.into_iter().any(|link| next.contains(&(link.1, 0)))
+                            && next(*segment).any(|link| behind.contains(&(link.1, 0)))
                 });
-                if goes_on && code(text[start]) == code(base) {
-                    now.insert((segment, start));
+                if goes_on && code(base).is_some() && code(base) == code(last) {
+                    now.insert((*segment, start));
                 }
             }
         }
-        next = Some(now);
+        behind = Some(now);
     }
-    next.unwrap_or_default()
+    behind.unwrap_or_default()
 }
 
 fn bases(graph: &Plain) -> usize {
