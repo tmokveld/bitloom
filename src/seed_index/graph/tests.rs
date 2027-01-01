@@ -1024,6 +1024,28 @@ fn numbers_are_even_with_both_strands() {
     graph.add(7, b"C");
 }
 
+/// A key that is its own reverse complement does not say which way a read goes.
+#[test]
+fn a_tie_leaves_the_direction_open() {
+    let graph = Plain::new(&[(0, "GACGTT")], &[]).with_both();
+    let spec = SeedSpec::canonical_kmers(4).unwrap();
+    let (index, _) = GraphSeedIndex::build(&graph.segments(), &spec, 1).unwrap();
+    for read in ["GACGTT", "AACGTC"] {
+        let mut hits = Vec::new();
+        index.query().lookup(read, |start, _, strand, found| {
+            hits.extend(found.map(|hit| (start, strand, hit)));
+        });
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[1], (1, Tie, hit(0, 1, Tie)), "{read}");
+        let same = read == "GACGTT";
+        assert!(
+            [0, 2]
+                .into_iter()
+                .all(|i| (hits[i].1 == hits[i].2.strand) == same)
+        );
+    }
+}
+
 /// The number behind the largest even one exists as well.
 #[test]
 fn the_largest_number() {

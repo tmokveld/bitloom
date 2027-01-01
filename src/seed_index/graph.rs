@@ -58,20 +58,27 @@
 //! In a graph with [both strands](crate::segments#links), a hit names a strand, and its start is
 //! counted on that strand as it is read. If the seed of the read and the hit have the same
 //! [`Strand`], the read goes along that strand from there, and if they are opposite, its reverse
-//! complement does. Seeds have to be canonical.
+//! complement does. **A [`Tie`](Strand::Tie) leaves that open, so try both.** Seeds have to be
+//! canonical.
 //!
 //! A seed on a walk can also be read from its other end. **It has a hit at one of the two
-//! ends,** not at both: on a forward strand if there is one, and otherwise where the number,
-//! then the start, is lower. So seeds inside of a segment are always on its forward strand.
-//! Walks that share one end of a seed but not the other can each keep a different end.
+//! ends,** not at both. If just one end is on a forward strand, it is that one, and otherwise
+//! the one with the lower number, then start. So seeds inside of a segment are always on its
+//! forward strand. Walks that share one end of a seed but not the other can each keep a
+//! different end.
 //!
 //! Starts are complete or skipped on each strand by itself. A window can be read from either
 //! end, and its seed has a hit if one of these two starts is complete.
 //!
 //! ```
-//! use bitloom::kmer::Strand;
+//! use bitloom::kmer::Strand::{self, Tie};
 //! use bitloom::seed_index::{SeedSpec, graph::GraphSeedIndex};
 //! use bitloom::segments::Segments;
+//!
+//! /// Whether the read goes along the strand of the hit, if that is known.
+//! fn along(read: Strand, hit: Strand) -> Option<bool> {
+//!     (read != Tie && hit != Tie).then_some(read == hit)
+//! }
 //!
 //! // ACCA, then AAGT as the reverse complement of ACTT.
 //! let mut graph = Segments::both_strands();
@@ -82,10 +89,10 @@
 //! let mut found = Vec::new();
 //! for read in ["CCAA", "TTGG", "AGTT"] {
 //!     index.query().lookup(read, |_, _, strand, hits| {
-//!         found.extend(hits.map(|hit| (read, hit.record, hit.start, hit.strand == strand)));
+//!         found.extend(hits.map(|h| (read, h.record, h.start, along(strand, h.strand))));
 //!     });
 //! }
-//! assert_eq!(found, [("CCAA", 0, 1, true), ("TTGG", 0, 1, false)]);
+//! assert_eq!(found, [("CCAA", 0, 1, Some(true)), ("TTGG", 0, 1, Some(false))]);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -303,8 +310,9 @@ fn add_segment(
         scanner.scan(side.record, sample, |start, key, strand| {
             inside.push((places.of(index, start, strand), key));
         });
-        if graph.has_both() && len >= window {
+        if graph.has_both() && window.is_multiple_of(2) && len >= window {
             // A window that is its own reverse complement can select another start from there.
+            // None of odd length is, since its middle base would be its own complement.
             let mut text = Vec::with_capacity(len);
             graph.get(index + 1).1.append(&mut text, 0..len);
             scanner.scan(Record::Ascii(&text), sample, |start, key, strand| {
