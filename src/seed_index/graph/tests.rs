@@ -314,6 +314,38 @@ fn a_record_in_pieces() {
     }
 }
 
+/// A graph in which every segment goes on, sometimes two ways. With it what one long walk
+/// spells, and the place of each base.
+fn long_walk(
+    draw: &mut impl FnMut() -> usize,
+    round: usize,
+) -> (Plain, Vec<u8>, Vec<(usize, usize)>) {
+    let count = 2 + draw() % 30;
+    let texts = (0..count).map(|i| {
+        let len = 1 + draw() % [2, 12, 50][round % 3];
+        (5 * i, record(draw, len, round % 2))
+    });
+    let mut graph = Plain {
+        texts: texts.collect(),
+        links: Vec::new(),
+    };
+    for i in 0..count {
+        graph.links.push((5 * i, 5 * ((i + 1) % count)));
+        if draw().is_multiple_of(3) {
+            graph.links.push((5 * i, 5 * (draw() % count)));
+        }
+    }
+    let (mut read, mut places, mut segment) = (Vec::new(), Vec::new(), 0);
+    while read.len() < 2 * MANY + 50 {
+        let text = &graph.texts[&segment];
+        read.extend(text);
+        places.extend((0..text.len()).map(|start| (segment, start)));
+        let next: Vec<_> = graph.next(segment).into_iter().collect();
+        segment = next[draw() % next.len()];
+    }
+    (graph, read, places)
+}
+
 /// A read of a walk finds the place of each of its seeds, and so does its other strand with
 /// canonical seeds.
 #[test]
@@ -322,33 +354,10 @@ fn reads_of_walks() {
     let (mut found, mut missing) = (0, 0);
     for spec in specs().into_iter().chain(long_specs()) {
         for round in 0..12 {
-            // Every segment goes on, so that walks can be long, and at most two ways.
-            let count = 2 + draw() % 30;
-            let texts = (0..count).map(|i| {
-                let len = 1 + draw() % [2, 12, 50][round % 3];
-                (5 * i, record(&mut draw, len, round % 2))
-            });
-            let mut graph = Plain {
-                texts: texts.collect(),
-                links: Vec::new(),
-            };
-            for i in 0..count {
-                graph.links.push((5 * i, 5 * ((i + 1) % count)));
-                if draw().is_multiple_of(3) {
-                    graph.links.push((5 * i, 5 * (draw() % count)));
-                }
-            }
+            let (graph, read, places) = long_walk(&mut draw, round);
             let segments = graph.segments();
             let (index, skipped) = GraphSeedIndex::build(&segments, &spec, 40).unwrap();
             let skipped: BTreeSet<_> = starts(&skipped).into_iter().collect();
-            let (mut read, mut places, mut segment) = (Vec::new(), Vec::new(), 0);
-            while read.len() < 2 * MANY + 50 {
-                let text = &graph.texts[&segment];
-                read.extend(text);
-                places.extend((0..text.len()).map(|start| (segment, start)));
-                let next: Vec<_> = graph.next(segment).into_iter().collect();
-                segment = next[draw() % next.len()];
-            }
             let mut query = index.query();
             let mut follow = |read: &[u8], turned: bool| {
                 let expected = seeds(&spec, read);
@@ -377,6 +386,69 @@ fn reads_of_walks() {
         }
     }
     assert!(found > 10_000 && missing > 100, "{found}, {missing}");
+}
+
+/// An exact match of `2k - s - 1` bases on a walk has a closed syncmer at its own place, unless
+/// one of its starts was skipped. One base less is not enough.
+#[test]
+fn long_matches_have_hits() {
+    let is_base = |base: &u8| b"ACGTacgt".contains(base);
+    let mut draw = random(78);
+    let (mut long, mut short, mut missing) = (0, 0, 0);
+    for (k, s) in [(3, 1), (6, 2), (9, 5), (21, 11), (32, 20)] {
+        for canonical in [false, true] {
+            let new = [SeedSpec::syncmers, SeedSpec::canonical_syncmers][usize::from(canonical)];
+            let spec = new(k, s, Closed).unwrap();
+            for round in 0..12 {
+                let (graph, walk, places) = long_walk(&mut draw, round);
+                let max = [2, 40][round / 6];
+                let (index, skipped) =
+                    GraphSeedIndex::build(&graph.segments(), &spec, max).unwrap();
+                let skipped: BTreeSet<_> = starts(&skipped).into_iter().collect();
+                let mut query = index.query();
+                let mut has_hit = |start: usize, len: usize, turned: bool| {
+                    let mut read = walk[start..start + len].to_vec();
+                    if turned {
+                        read = opposite(&read);
+                    }
+                    let mut hit = false;
+                    query.lookup(&read, |at, _, _, mut hits| {
+                        let at = if turned { len - k - at } else { at };
+                        let (segment, start) = places[start + at];
+                        hit |= hits.any(|h| (h.record, h.start) == (segment, start));
+                    });
+                    hit
+                };
+                for len in [2 * k - s - 1, 2 * k - s - 2] {
+                    for start in 0..=walk.len() - len {
+                        if !walk[start..start + len].iter().all(is_base) {
+                            continue;
+                        }
+                        let complete = (start..=start + len - k)
+                            .all(|start| !skipped.contains(&places[start]));
+                        for turned in [false, true] {
+                            if turned && !canonical {
+                                continue;
+                            }
+                            let hit = has_hit(start, len, turned);
+                            if len == 2 * k - s - 2 {
+                                short += usize::from(complete && !hit);
+                            } else if complete {
+                                assert!(hit, "{spec}, {max}, {start}, {turned}: {graph:?}");
+                                long += 1;
+                            } else {
+                                missing += usize::from(!hit);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        long > 10_000 && short > 100 && missing > 100,
+        "{long}, {short}, {missing}"
+    );
 }
 
 /// The first two starts of segment 0 have 2 walks of six bases, the others 10.

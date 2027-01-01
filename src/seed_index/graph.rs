@@ -1,4 +1,89 @@
-//! Seeds of a graph, including those that cross links.
+//! Index the seeds of a sequence graph, including those that cross links.
+//!
+//! A [`GraphSeedIndex`] is a [`SeedIndex`] of [`Segments`] and the links between them. Every
+//! hit has the number of a segment as its `record`, and a start in that segment.
+//!
+//! ```
+//! use bitloom::seed_index::{SeedSpec, graph::GraphSeedIndex};
+//! use bitloom::segments::Segments;
+//!
+//! // A base that differs: C or T.
+//! let mut graph = Segments::new();
+//! for (number, text) in ["ACGTTGCA", "C", "T", "GGATCCA"].into_iter().enumerate() {
+//!     graph.add(number, text);
+//! }
+//! for (from, to) in [(0, 1), (0, 2), (1, 3), (2, 3)] {
+//!     graph.link(from, to);
+//! }
+//! let spec = SeedSpec::canonical_kmers(5)?;
+//! let (index, skipped) = GraphSeedIndex::build(&graph, &spec, 256)?;
+//! assert!(skipped.is_empty());
+//!
+//! // A read with the T. All of its seeds begin in segment 0 and cross links.
+//! let mut places = Vec::new();
+//! index.query().lookup("GCATGGA", |start, _, _, hits| {
+//!     places.extend(hits.map(|hit| (start, hit.record, hit.start)));
+//! });
+//! assert_eq!(places, [(0, 0, 5), (1, 0, 6), (2, 0, 7)]);
+//!
+//! let mut bytes = Vec::new();
+//! index.write_to(&mut bytes, b"names")?;
+//! let (loaded, metadata) = GraphSeedIndex::read_from_checked(&bytes[..], &spec, &graph)?;
+//! assert_eq!((loaded.skipped(), &metadata[..]), (0, &b"names"[..]));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Hits
+//!
+//! Each start of a segment is either complete or skipped:
+//!
+//! - **Complete:** at most `max_walks` [walks](crate::segments#walks) of [`SeedSpec::span`]
+//!   bases begin there. It has one hit for every key and strand that the settings select from
+//!   any of them, each read by itself. Walks that agree in both give one hit.
+//! - **Skipped:** more walks begin there. It has no hits at all, and
+//!   [`build`](GraphSeedIndex::build) names it.
+//!
+//! **A hit tells where a seed begins, not which way it goes on.** Two seeds of a read can hit
+//! the same segment on different branches. An alignment to the graph has to settle that.
+//!
+//! The seeds are k-mers, syncmers or those of one mask, with or without a
+//! [sample](crate::sample). Minimizers also depend on the bases next to them, which differ
+//! between walks, so they give [`Error::Minimizers`].
+//!
+//! # What a lookup cannot miss
+//!
+//! Let a read have some bases in common with a walk, without a break or a difference. If no
+//! start in that part was skipped, it has a hit at its place as soon as it is this long:
+//!
+//! | Seeds | Bases |
+//! | --- | --- |
+//! | K-mers, a mask | [`SeedSpec::span`]: every start has a seed |
+//! | Closed syncmers | `2 * k - s - 1` |
+//! | Open syncmers, or any seeds with a sample | no length is enough |
+//!
+//! Canonical settings cover reads of both strands, the others only reads in the direction of
+//! the links. If [`GraphSeedIndex::skipped`] is not zero, a read without hits shows nothing
+//! unless you check that none of the skipped starts matter to it.
+//!
+//! # The limit on walks
+//!
+//! Where many short segments branch in a row, the number of walks can double with every few
+//! bases. `max_walks` bounds the work and the number of hits of one start. A start inside of a
+//! segment has one walk, so only the last `span - 1` starts of each segment can be skipped.
+//!
+//! Start with 256 for seeds of up to about 32 bases, and with 4096 for masks that span twice as
+//! many. A larger limit costs little if few starts need it. If more than a few starts are
+//! skipped, raise the limit or use shorter seeds. [`Segments::skipped`] counts them for a span
+//! and a limit without building an index.
+//!
+//! # Files
+//!
+//! A file has the format of a [seed index](super#files), with a description of the graph ahead
+//! of the settings. [`SeedIndex::read_from`] refuses it. The description has the limit, the
+//! number of skipped starts, and a checksum of the numbers, bases and links of the graph, but
+//! not the graph itself. [`GraphSeedIndex::read_from_checked`] compares it with a graph that you
+//! have. Graphs with the same segments and links give the same file, whatever the order of the
+//! links.
 
 use super::{Query, SeedIndex, SeedIndexBuilder, SeedMethod, SeedSpec};
 use crate::dna::Record;

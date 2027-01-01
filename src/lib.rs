@@ -2,6 +2,7 @@
 //! [`kmer`] and gapped words with [`spaced`], or select some of the words with
 //! [`minimizer`], [`syncmer`] or [`sample`]. Look up where any of them occur with
 //! [`postings`], keep the scan settings with the postings using [`seed_index`],
+//! index the seeds of a sequence graph in [`segments`] with [`seed_index::graph`],
 //! or find patterns of any length with [`fm`].
 //!
 //! Use [`kmer::DnaKmer`] for a single word and [`kmer::DnaKmers`] for a

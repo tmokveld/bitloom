@@ -3,7 +3,8 @@
 //! A [`SeedSpec`] describes the scanner, its lengths or mask, strand handling and
 //! optional [sample](crate::sample). A [`SeedIndexBuilder`] takes whole records.
 //! The finished [`SeedIndex`] needs only the settings and [`Postings`]. Each thread
-//! can have a [`Query`] with its own scanner and buffers.
+//! can have a [`Query`] with its own scanner and buffers. For a sequence graph use
+//! [`graph`].
 //!
 //! ```
 //! use bitloom::seed_index::{MinimizerRule, ReadError, SeedIndex, SeedIndexBuilder, SeedSpec};

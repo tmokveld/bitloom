@@ -3,7 +3,7 @@
 [![CI](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers, syncmers and samples of k-mers**, and for finding where such seeds or patterns of any length occur. Scan ASCII once or pack a record for repeated queries. Borrowed views and k-mer scans need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
+Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers, syncmers and samples of k-mers**, and for finding where such seeds or patterns of any length occur. Seeds can also be those of a sequence graph. Scan ASCII once or pack a record for repeated queries. Borrowed views and k-mer scans need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
 
 ## Rust API
 
@@ -222,6 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Seeds that do not depend on the bases next to them, without large gaps | Closed syncmers |
 | What two genomes or samples have in common | K-mers with a `Sample` |
 | Distant sequences with few insertions and deletions | Spaced seeds, all or with a `Sample` |
+| A [sequence graph](#sequence-graphs) | K-mers, closed syncmers or a mask. Minimizers do not work there |
 
 ## Seed indexes
 
@@ -265,6 +266,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Queries** take ASCII or packed records. The callback receives the query start, key as a `u64`, strand and the indexed hits, even if there are none. Starts follow scanner order, including repeats. Forward scans report `Strand::Forward`. Reuse one query per thread. It owns a scanner and looks up keys in batches, with a fixed amount of space for keys, starts and strands.
 - **Files** use the postings format with a versioned description of the scanner before your own metadata. `read_from_checked` compares the settings before loading the tables. Both readers require a description. Use `Postings::read_from` for raw postings.
 - **Keys** use `AcgtMsb`. For direct lookups with compatible codes, use `index.postings()`. For custom selection or another encoding, build postings directly.
+
+### Sequence graphs
+
+A `GraphSeedIndex` has the seeds of segments that are joined by links, **including the seeds that cross links**. A hit gives the number of a segment, a start in it and the strand.
+
+```rust
+use bitloom::seed_index::{SeedSpec, SyncmerRule, graph::GraphSeedIndex};
+use bitloom::segments::Segments;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A base that differs: C or T.
+    let mut graph = Segments::new();
+    for (number, text) in ["ACGTTGCA", "C", "T", "GGATCCA"].into_iter().enumerate() {
+        graph.add(number, text);
+    }
+    for (from, to) in [(0, 1), (0, 2), (1, 3), (2, 3)] {
+        graph.link(from, to);
+    }
+    let spec = SeedSpec::canonical_syncmers(5, 3, SyncmerRule::Closed)?;
+    let (index, skipped) = GraphSeedIndex::build(&graph, &spec, 256)?;
+    assert!(skipped.is_empty());
+
+    let mut places = Vec::new();
+    index.query().lookup("GCATGGA", |start, _key, _strand, hits| {
+        places.extend(hits.map(|hit| (start, hit.record, hit.start)));
+    });
+    assert!(!places.is_empty());
+    assert!(places.iter().all(|&(start, segment, at)| (segment, at) == (0, start + 5)));
+    Ok(())
+}
+```
+
+- **Graph:** Number the segments in increasing order. They are ASCII or packed, and not empty. Links go from the end of a segment to the begin of another or of the same one, without overlap. Cycles are fine. Links to the other strand of a segment are not supported.
+- **Seeds:** K-mers, syncmers or one mask, with or without a `Sample`. Minimizers give an error, since they depend on the bases next to them and those differ between branches.
+- **Branches:** A hit tells where a seed begins, not which way it goes on. Settle that with an alignment.
+- **Limit:** A start with more than `max_walks` ways to go on has no hits and is named in `skipped`. Every other start has all of its seeds. Begin with 256, or with 4096 if a seed spans more than about 32 bases. `graph.skipped(span, max_walks)` counts such starts without an index.
+- **No hit, no match:** If nothing was skipped, an exact match without breaks cannot be missed from `span` bases on with k-mers or a mask, and from `2 * k - s - 1` on with closed syncmers. Open syncmers and samples promise no length. Use canonical settings for reads of both strands.
+- **Files:** `read_from_checked` takes the settings and the graph, and refuses a file made with others before it loads the tables. The graph itself is not in the file.
 
 ## Postings
 
