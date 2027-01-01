@@ -24,9 +24,28 @@
 //! # Links
 //!
 //! A link joins the end of one segment to the begin of another or of the same one, and no
-//! bases overlap there. Both are read forward: there is no link to the other strand of a
-//! segment. Cycles are allowed. The order of the links and whether some are repeated makes no
-//! difference.
+//! bases overlap there. Cycles are allowed. The order of the links and whether some are
+//! repeated makes no difference.
+//!
+//! In a graph from [`Segments::new`], every segment is read forward. One from
+//! [`Segments::both_strands`] also has links to and from the reverse complement of a segment,
+//! such as `L 1 + 2 - 0M` in a GFA file. There **a number names a strand**: segments have
+//! even numbers, and `n + 1` is the reverse complement of segment `n`. All else that gives or
+//! takes the number of a segment means a strand as well, with starts counted on it as it is
+//! read. A walk can be read from its other end too, so the link from `a` to `b` also joins the
+//! other strand of `b` to that of `a`.
+//!
+//! ```
+//! use bitloom::segments::Segments;
+//! let mut graph = Segments::both_strands();
+//! graph.add(2, "ACGT");
+//! graph.add(4, "TTC");
+//! // ACGT, then GAA. So TTC is also followed by ACGT, which here is its own reverse complement.
+//! graph.link(2, 5);
+//! let both = graph.skipped(5, 1)?;
+//! assert!(both.is_empty());
+//! # Ok::<(), bitloom::segments::Error>(())
+//! ```
 //!
 //! # Walks
 //!
@@ -69,7 +88,8 @@ impl core::error::Error for Error {}
 /// Starts of one segment that have more walks than the limit allows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Skipped {
-    /// Number of the segment.
+    /// Number of the segment, or of a strand of it if the graph has
+    /// [both](Segments::both_strands).
     pub segment: usize,
     /// These starts. There is at least one, and they reach to the end of the segment: a later
     /// start needs more bases from other segments, so it never has fewer walks.
@@ -82,20 +102,68 @@ pub struct Segments<'a> {
     numbers: Vec<usize>,
     records: Vec<Record<'a>>,
     links: Vec<(usize, usize)>,
+    both: bool,
+}
+
+/// One strand of a segment.
+#[derive(Clone, Copy)]
+pub(crate) struct Side<'a> {
+    pub(crate) record: Record<'a>,
+    /// Whether it is the reverse complement.
+    turned: bool,
+}
+
+impl Side<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.record.len()
+    }
+
+    /// Append some of its bases as ASCII.
+    pub(crate) fn append(&self, text: &mut Vec<u8>, range: Range<usize>) {
+        if !self.turned {
+            return append(text, self.record, range);
+        }
+        let (len, old) = (self.len(), text.len());
+        append(text, self.record, len - range.end..len - range.start);
+        text[old..].reverse();
+        for base in &mut text[old..] {
+            *base = match *base {
+                b'A' | b'a' => b'T',
+                b'C' | b'c' => b'G',
+                b'G' | b'g' => b'C',
+                b'T' | b't' => b'A',
+                _ => b'N',
+            };
+        }
+    }
 }
 
 impl<'a> Segments<'a> {
-    /// A graph without segments.
+    /// A graph without segments, for links between segments that are read forward.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A graph without segments, for links between any strands of them. See
+    /// [the module](self#links) for what the numbers mean.
+    pub fn both_strands() -> Self {
+        Self {
+            both: true,
+            ..Self::default()
+        }
     }
 
     /// Add the next segment, ASCII or packed. It needs at least one base, which is checked
     /// when the graph is used.
     ///
     /// # Panics
-    /// The numbers must strictly increase. Some can be missing.
+    /// The numbers must strictly increase. Some can be missing. With
+    /// [both strands](Self::both_strands) they must be even.
     pub fn add(&mut self, number: usize, sequence: impl Into<Record<'a>>) {
+        assert!(
+            !self.both || number.is_multiple_of(2),
+            "a segment with an odd number, which is that of a reverse complement"
+        );
         assert!(
             self.numbers.last().is_none_or(|&last| last < number),
             "the segments are not in order"
@@ -111,7 +179,7 @@ impl<'a> Segments<'a> {
         self.links.push((from, to));
     }
 
-    /// Number of segments.
+    /// Number of segments. Both strands of one count once.
     pub fn len(&self) -> usize {
         self.numbers.len()
     }
@@ -133,7 +201,7 @@ impl<'a> Segments<'a> {
     /// `max_walks` is zero.
     pub fn skipped(&self, span: usize, max_walks: u32) -> Result<Vec<Skipped>, Error> {
         let mut walks = Walks::new(self, span, max_walks)?;
-        let skipped = (0..self.len()).filter_map(|i| walks.across(i, None, |_| {}));
+        let skipped = (0..self.strands()).filter_map(|i| walks.across(i, None, |_| {}));
         Ok(skipped.collect())
     }
 
@@ -142,13 +210,36 @@ impl<'a> Segments<'a> {
         Ok(digest(self, &Links::new(self)?))
     }
 
-    /// The number and the bases of the segment at `index`.
-    pub(crate) fn get(&self, index: usize) -> (usize, Record<'a>) {
-        (self.numbers[index], self.records[index])
+    pub(crate) fn has_both(&self) -> bool {
+        self.both
+    }
+
+    /// Number of strands that a walk can visit. From here on one of them is meant by an index,
+    /// in the order of their numbers. Without both strands these are the segments.
+    pub(crate) fn strands(&self) -> usize {
+        self.len() << u32::from(self.both)
+    }
+
+    /// The number and the bases of the strand at `index`.
+    pub(crate) fn get(&self, index: usize) -> (usize, Side<'a>) {
+        let turned = self.both && index % 2 == 1;
+        let index = index >> u32::from(self.both);
+        let record = self.records[index];
+        let number = self.numbers[index] + usize::from(turned);
+        (number, Side { record, turned })
+    }
+
+    /// The index of a strand.
+    fn index(&self, number: usize) -> Option<usize> {
+        if !self.both {
+            return self.numbers.binary_search(&number).ok();
+        }
+        let index = self.numbers.binary_search(&(number & !1)).ok()?;
+        Some(2 * index + number % 2)
     }
 }
 
-/// For the index of every segment those of its successors, each once and in order.
+/// For the index of every strand those of its successors, each once and in order.
 struct Links {
     begins: Vec<usize>,
     to: Vec<usize>,
@@ -160,26 +251,33 @@ impl Links {
             let segment = graph.numbers[i];
             return Err(Error::EmptySegment { segment });
         }
-        let index = |number| graph.numbers.binary_search(&number).ok();
         let pairs = graph.links.iter().map(|&(from, to)| {
-            let pair = index(from).zip(index(to));
+            let pair = graph.index(from).zip(graph.index(to));
             pair.ok_or(Error::UnknownSegment { from, to })
         });
         let mut pairs = pairs.collect::<Result<Vec<_>, _>>()?;
+        if graph.both {
+            // Read from the other end.
+            pairs.extend_from_within(..);
+            let half = pairs.len() / 2;
+            for pair in &mut pairs[half..] {
+                *pair = (pair.1 ^ 1, pair.0 ^ 1);
+            }
+        }
         pairs.sort_unstable();
         pairs.dedup();
-        let mut begins = vec![0; graph.len() + 1];
+        let mut begins = vec![0; graph.strands() + 1];
         for &(from, _) in &pairs {
             begins[from + 1] += 1;
         }
-        for i in 0..graph.len() {
+        for i in 0..graph.strands() {
             begins[i + 1] += begins[i];
         }
         let to = pairs.into_iter().map(|(_, to)| to).collect();
         Ok(Self { begins, to })
     }
 
-    /// Where the successors of a segment are in `to`.
+    /// Where the successors of a strand are in `to`.
     fn of(&self, index: usize) -> Range<usize> {
         self.begins[index]..self.begins[index + 1]
     }
@@ -265,7 +363,7 @@ impl<'g, 'a> Walks<'g, 'a> {
     }
 
     /// Call `visit` so that the windows of all texts are those of all walks that leave the
-    /// segment at `index`. The same window can come again.
+    /// strand at `index`. The same window can come again.
     ///
     /// Returns the starts that are skipped. They are noticed only on the way, so windows of
     /// them can have been visited by then. To leave these out, start again with the returned
@@ -288,7 +386,7 @@ impl<'g, 'a> Walks<'g, 'a> {
         let reach = self.reach;
         let within = |need: usize| (starts + need).saturating_sub(reach);
         self.text.clear();
-        append(&mut self.text, record, first..record.len());
+        record.append(&mut self.text, first..record.len());
         self.counts.fill(0);
         // The largest need without too many walks so far.
         let mut limit = known.map_or(reach, |over| over.starts.start - first + reach - starts);
@@ -306,11 +404,11 @@ impl<'g, 'a> Walks<'g, 'a> {
             };
             let to = self.links.to[link];
             step.to = to;
-            let record = self.graph.records[to];
+            let (_, record) = self.graph.get(to);
             let next = self.links.of(to);
             let more = record.len().min(limit - behind);
             self.text.truncate(starts + behind);
-            append(&mut self.text, record, 0..more);
+            record.append(&mut self.text, 0..more);
             // This step completes a walk for each of these needs.
             let last = if next.is_empty() {
                 limit
@@ -375,6 +473,9 @@ const PART: usize = 1 << 12;
 /// as uppercase ASCII with N for a break, then for each link the numbers of its segments.
 /// Numbers take 8 bytes, the low one first. Segments and links are in increasing order.
 ///
+/// With both strands the segments are the same, and the links are those between strands, each
+/// in both directions unless these are equal. Whether a graph has both is not in here.
+///
 /// Files contain this. A change needs a new version of every format that does.
 fn digest(graph: &Segments<'_>, links: &Links) -> u64 {
     let mut sum = Checksum::new();
@@ -389,8 +490,7 @@ fn digest(graph: &Segments<'_>, links: &Links) -> u64 {
     let number = |n: usize| (n as u64).to_le_bytes();
     bytes.extend(number(graph.len()));
     bytes.extend(number(links.to.len()));
-    for i in 0..graph.len() {
-        let (segment, record) = graph.get(i);
+    for (&segment, &record) in graph.numbers.iter().zip(&graph.records) {
         bytes.extend(number(segment));
         bytes.extend(number(record.len()));
         for start in (0..record.len()).step_by(PART) {
@@ -405,10 +505,10 @@ fn digest(graph: &Segments<'_>, links: &Links) -> u64 {
             settle(&mut bytes, PART);
         }
     }
-    for i in 0..graph.len() {
+    for i in 0..graph.strands() {
         for &to in &links.to[links.of(i)] {
-            bytes.extend(number(graph.numbers[i]));
-            bytes.extend(number(graph.numbers[to]));
+            bytes.extend(number(graph.get(i).0));
+            bytes.extend(number(graph.get(to).0));
             settle(&mut bytes, PART);
         }
     }

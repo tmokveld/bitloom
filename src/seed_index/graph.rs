@@ -53,6 +53,41 @@
 //! **A hit tells where a seed begins, not which way it goes on.** Two seeds of a read can hit
 //! the same segment on different branches. An alignment to the graph has to settle that.
 //!
+//! # Both strands
+//!
+//! In a graph with [both strands](crate::segments#links), a hit names a strand, and its start is
+//! counted on that strand as it is read. If the seed of the read and the hit have the same
+//! [`Strand`], the read goes along that strand from there, and if they are opposite, its reverse
+//! complement does. Seeds have to be canonical.
+//!
+//! A seed on a walk can also be read from its other end. **It has a hit at one of the two
+//! ends,** not at both: on a forward strand if there is one, and otherwise where the number,
+//! then the start, is lower. So seeds inside of a segment are always on its forward strand, and
+//! lookups give no hit twice. Only if the same key goes from one start to several ends, some of
+//! these can have hits of their own. Each strand has its starts, and it is enough for a seed
+//! that one of its two walks is complete.
+//!
+//! ```
+//! use bitloom::kmer::Strand;
+//! use bitloom::seed_index::{SeedSpec, graph::GraphSeedIndex};
+//! use bitloom::segments::Segments;
+//!
+//! // ACCA, then AAGT as the reverse complement of ACTT.
+//! let mut graph = Segments::both_strands();
+//! graph.add(0, "ACCA");
+//! graph.add(2, "ACTT");
+//! graph.link(0, 3);
+//! let (index, _) = GraphSeedIndex::build(&graph, &SeedSpec::canonical_kmers(4)?, 256)?;
+//! let mut found = Vec::new();
+//! for read in ["CCAA", "TTGG", "AGTT"] {
+//!     index.query().lookup(read, |_, _, strand, hits| {
+//!         found.extend(hits.map(|hit| (read, hit.record, hit.start, hit.strand == strand)));
+//!     });
+//! }
+//! assert_eq!(found, [("CCAA", 0, 1, true), ("TTGG", 0, 1, false)]);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
 //! # What a lookup cannot miss
 //!
 //! Let a read have some bases in common with a walk, without a break or a difference. If no
@@ -66,7 +101,8 @@
 //! | Open syncmers, or any seeds with a [sample](crate::sample) | no length is enough |
 //!
 //! Canonical settings cover reads of both strands, the others only reads in the direction of
-//! the links. If [`GraphSeedIndex::skipped`] is not zero, a read without hits shows nothing
+//! the links. A minimizer from the other strand can begin elsewhere in the same window, with
+//! the same key, if that window is its own reverse complement. If [`GraphSeedIndex::skipped`] is not zero, a read without hits shows nothing
 //! unless you check that none of the skipped starts matter to it.
 //!
 //! # The limit on walks
@@ -112,6 +148,9 @@ pub enum Error {
     Segments(segments::Error),
     /// The segments or the seeds are too many, see [`postings::Error::TooLarge`].
     Postings(postings::Error),
+    /// The graph has [both strands](Segments::both_strands) but the settings are not canonical,
+    /// so a seed would have another key if it is read from its other end.
+    OneStrand,
 }
 
 impl From<segments::Error> for Error {
@@ -131,6 +170,9 @@ impl fmt::Display for Error {
         match self {
             Self::Segments(error) => error.fmt(f),
             Self::Postings(error) => error.fmt(f),
+            Self::OneStrand => {
+                f.write_str("a graph with both strands of its segments needs canonical seeds")
+            }
         }
     }
 }
@@ -140,30 +182,59 @@ impl core::error::Error for Error {
         match self {
             Self::Segments(error) => Some(error),
             Self::Postings(error) => Some(error),
+            Self::OneStrand => None,
         }
     }
 }
 
-/// Places of all segments in a row, with the strand of a seed in the low two bits.
+/// Places of all segments in a row, or of all their strands, with the strand of a seed in the
+/// low two bits.
 struct Places {
+    /// The last one is the end.
     begins: Vec<u64>,
 }
 
 impl Places {
     fn new(graph: &Segments<'_>) -> Self {
         let mut end = 0;
-        let begins = (0..graph.len()).map(|i| {
-            let begin = end;
+        let mut begins = vec![0];
+        begins.extend((0..graph.strands()).map(|i| {
             end += graph.get(i).1.len() as u64;
-            begin
-        });
-        Self {
-            begins: begins.collect(),
-        }
+            end
+        }));
+        Self { begins }
     }
 
     fn of(&self, index: usize, start: usize, strand: Strand) -> u64 {
         (self.begins[index] + start as u64) << 2 | strand as u64
+    }
+
+    fn len(&self, index: usize) -> usize {
+        (self.begins[index + 1] - self.begins[index]) as usize
+    }
+
+    /// The place that is kept of a seed in a graph with both strands. It is given by the places
+    /// of its first and its last base, and can be read from the other end as well. Of the two
+    /// starts one on a forward strand counts, then the one that comes first.
+    fn kept(&self, first: (usize, usize), last: (usize, usize), strand: Strand) -> u64 {
+        let (index, start) = last;
+        let start = self.len(index) - 1 - start;
+        let ends = [(first.0, first.1, strand), (index ^ 1, start, turn(strand))];
+        let order = |&(index, start, strand): &(usize, usize, Strand)| {
+            (index % 2, index, start, strand as u8)
+        };
+        let [a, b] = ends;
+        let (index, start, strand) = if order(&a) <= order(&b) { a } else { b };
+        self.of(index, start, strand)
+    }
+}
+
+/// The strand of a canonical key when its bases are read from the other end.
+fn turn(strand: Strand) -> Strand {
+    match strand {
+        Strand::Forward => Strand::Reverse,
+        Strand::Reverse => Strand::Forward,
+        Strand::Tie => Strand::Tie,
     }
 }
 
@@ -208,8 +279,9 @@ impl Linked {
     }
 }
 
-/// Add the seeds of one segment in order and each once: those inside of it, and those of `linked`
-/// that lie in it.
+/// Add the seeds of one strand in order and each once: those inside of it, and those of `linked`
+/// that begin in it. Those inside of a reverse complement are also in the segment itself, and
+/// have their places there.
 fn add_segment(
     builder: &mut SeedIndexBuilder,
     graph: &Segments<'_>,
@@ -218,27 +290,37 @@ fn add_segment(
     linked: &mut Peekable<slice::Iter<'_, Seed>>,
     inside: &mut Vec<Seed>,
 ) {
-    let (segment, record) = graph.get(index);
-    let wide = builder.spec.window() > builder.spec.span();
+    let (number, side) = graph.get(index);
+    let (len, span, window) = (side.len(), builder.spec.span(), builder.spec.window());
     inside.clear();
-    if wide {
+    if graph.has_both() && index % 2 == 1 {
+    } else if window > span {
         // Each window settles ties by itself, so a later one can select an earlier seed, and
         // also one that came before.
         let (scanner, sample) = (&mut builder.scanner, builder.spec.sampling());
-        scanner.scan(record, sample, |start, key, strand| {
+        scanner.scan(side.record, sample, |start, key, strand| {
             inside.push((places.of(index, start, strand), key));
         });
+        if graph.has_both() && len >= window {
+            // A window that is its own reverse complement can select another start from there.
+            let mut text = Vec::with_capacity(len);
+            graph.get(index + 1).1.append(&mut text, 0..len);
+            scanner.scan(Record::Ascii(&text), sample, |start, key, strand| {
+                let start = len - span - start;
+                inside.push((places.of(index, start, turn(strand)), key));
+            });
+        }
         inside.sort_unstable();
         inside.dedup();
     } else {
         // These come before all that cross the end of the segment.
-        builder.add_record(segment, record);
+        builder.add_record(number, side.record);
     }
     let begin = places.begins[index];
     let mut add = |(place, key): Seed| {
         let strand = STRANDS[place as usize & 3];
         let start = (place >> 2) - begin;
-        builder.postings.add(segment, start as usize, key, strand);
+        builder.postings.add(number, start as usize, key, strand);
     };
     for &seed in &*inside {
         while let Some(&before) = linked.next_if(|linked| linked.0 < seed.0) {
@@ -248,7 +330,7 @@ fn add_segment(
         linked.next_if_eq(&&seed);
         add(seed);
     }
-    let end = places.of(index, record.len(), Strand::Forward);
+    let end = places.of(index, len, Strand::Forward);
     while let Some(&seed) = linked.next_if(|seed| seed.0 < end) {
         add(seed);
     }
@@ -259,6 +341,8 @@ fn add_segment(
 pub struct GraphSeedIndex {
     /// Not public, since it would save a file that does not mention the graph.
     seeds: SeedIndex,
+    /// Whether records are strands of segments.
+    both: bool,
     max_walks: u32,
     skipped: u64,
     /// Of the graph, to compare it with another one after loading.
@@ -271,7 +355,8 @@ impl GraphSeedIndex {
     ///
     /// # Errors
     /// Returns an [`Error`] if the graph has an empty segment or a link to an unknown one, if
-    /// `max_walks` is zero, or at the limits of
+    /// `max_walks` is zero, if the graph has [both strands](Segments::both_strands) and `spec`
+    /// is not canonical, or at the limits of
     /// [`PostingsBuilder::finish`](postings::PostingsBuilder::finish).
     pub fn build(
         graph: &Segments<'_>,
@@ -279,13 +364,18 @@ impl GraphSeedIndex {
         max_walks: u32,
     ) -> Result<(Self, Vec<Skipped>), Error> {
         let mut walks = Walks::new(graph, spec.window(), max_walks)?;
+        let both = graph.has_both();
+        if both && !spec.is_canonical() {
+            return Err(Error::OneStrand);
+        }
         let places = Places::new(graph);
-        // A window that is wider than its seed can select one in any other segment.
-        let wide = spec.window() > spec.span();
+        // A window that is wider than its seed can select one in any other segment, and the
+        // other end of a seed can be in any.
+        let anywhere = both || spec.window() > spec.span();
         let mut builder = SeedIndexBuilder::new(spec.clone());
         let (mut linked, mut skipped) = (Linked::default(), Vec::new());
         let mut left = 0;
-        for i in 0..graph.len() {
+        for i in 0..graph.strands() {
             let mut known = None;
             loop {
                 linked.new.clear();
@@ -294,8 +384,14 @@ impl GraphSeedIndex {
                     builder
                         .scanner
                         .scan(text, spec.sampling(), |start, key, strand| {
-                            let (segment, start) = walk.locate(start);
-                            linked.new.push((places.of(segment, start, strand), key));
+                            let (index, first) = walk.locate(start);
+                            let place = if both {
+                                let last = walk.locate(start + spec.span() - 1);
+                                places.kept((index, first), last, strand)
+                            } else {
+                                places.of(index, first, strand)
+                            };
+                            linked.new.push((place, key));
                         });
                 });
                 if over == known {
@@ -305,7 +401,7 @@ impl GraphSeedIndex {
             }
             skipped.extend(known);
             linked.keep();
-            if !wide || i + 1 == graph.len() {
+            if !anywhere || i + 1 == graph.strands() {
                 linked.sort();
                 let mut seeds = linked.seeds.iter().peekable();
                 for i in left..=i {
@@ -317,6 +413,7 @@ impl GraphSeedIndex {
         }
         let index = Self {
             seeds: builder.finish()?,
+            both,
             max_walks,
             skipped: skipped.iter().map(|over| over.starts.len() as u64).sum(),
             digest: walks.digest(),

@@ -6,7 +6,7 @@
 //! |---:|---|
 //! | 8 | Magic |
 //! | 4 | Version |
-//! | 4 | Links: 1 if all are forward and a record is a segment |
+//! | 4 | Links: 1 if all are forward and a record is a segment, 2 if they join strands and a record is a strand |
 //! | 8 | Most walks of a start that is not skipped |
 //! | 8 | Number of skipped starts |
 //! | 8 | Digest of the graph |
@@ -24,8 +24,11 @@ const MAGIC: &[u8; 8] = b"bitwalk\0";
 const VERSION: u32 = 1;
 const HEADER: usize = 40;
 
-/// The only kind of links in version 1.
+/// Links between segments that are read forward.
 const FORWARD: u32 = 1;
+/// Links between strands. Seeds are canonical, and a strand has an even number or the one behind
+/// that of its reverse complement.
+const STRANDS: u32 = 2;
 
 /// Why a [`GraphSeedIndex`] could not be loaded.
 #[derive(Debug)]
@@ -103,7 +106,8 @@ impl GraphSeedIndex {
         let mut bytes = Vec::with_capacity(HEADER);
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&FORWARD.to_le_bytes());
+        let links = if self.both { STRANDS } else { FORWARD };
+        bytes.extend_from_slice(&links.to_le_bytes());
         for number in [self.max_walks.into(), self.skipped, self.digest] {
             bytes.extend_from_slice(&u64::to_le_bytes(number));
         }
@@ -123,7 +127,7 @@ impl GraphSeedIndex {
     }
 
     /// Like [`read_from`](Self::read_from), requiring exactly the settings `spec` and an index
-    /// of `graph`: the same numbers, bases and links. Upper or lower case, packing, and the
+    /// of `graph`: the same numbers, bases and links, and both strands or not. Upper or lower case, packing, and the
     /// order and repetition of links make no difference. The limit on walks is not compared.
     /// Look at [`max_walks`](Self::max_walks) if it matters.
     ///
@@ -137,25 +141,29 @@ impl GraphSeedIndex {
         spec: &SeedSpec,
         graph: &Segments<'_>,
     ) -> Result<(Self, Vec<u8>), ReadError> {
-        let digest = graph.digest()?;
-        Self::read(&mut input, Some((spec, digest)))
+        let graph = (graph.has_both(), graph.digest()?);
+        Self::read(&mut input, Some((spec, graph)))
     }
 
     fn read(
         input: &mut dyn Read,
-        expected: Option<(&SeedSpec, u64)>,
+        expected: Option<(&SeedSpec, (bool, u64))>,
     ) -> Result<(Self, Vec<u8>), ReadError> {
         let (postings, (head, spec, metadata)) = Postings::read_with(input, |k, bytes| {
             let head = Head::decode(&bytes)?;
             let wanted = expected.map(|expected| expected.0);
             let (spec, metadata) = SeedSpec::split(bytes, HEADER, k, wanted)?;
-            if expected.is_some_and(|expected| expected.1 != head.digest) {
+            if expected.is_some_and(|expected| expected.1 != (head.both, head.digest)) {
                 return Err(ReadError::OtherGraph);
+            }
+            if head.both && !spec.is_canonical() {
+                return Err(ReadError::InvalidGraph);
             }
             Ok((head, spec, metadata))
         })?;
         let index = Self {
             seeds: SeedIndex { spec, postings },
+            both: head.both,
             max_walks: head.max_walks,
             skipped: head.skipped,
             digest: head.digest,
@@ -165,6 +173,7 @@ impl GraphSeedIndex {
 }
 
 struct Head {
+    both: bool,
     max_walks: u32,
     skipped: u64,
     digest: u64,
@@ -183,10 +192,11 @@ impl Head {
         let links = u32::from_le_bytes(header[12..16].try_into().unwrap());
         let number = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
         let max_walks = u32::try_from(number(16)).map_err(|_| InvalidGraph)?;
-        if links != FORWARD || max_walks == 0 {
+        if ![FORWARD, STRANDS].contains(&links) || max_walks == 0 {
             return Err(InvalidGraph);
         }
         Ok(Self {
+            both: links == STRANDS,
             max_walks,
             skipped: number(24),
             digest: number(32),

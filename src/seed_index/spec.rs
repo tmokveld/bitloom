@@ -179,6 +179,16 @@ impl SeedSpec {
         self.sample
     }
 
+    /// Whether a sequence and its reverse complement have the same keys.
+    pub(super) fn is_canonical(&self) -> bool {
+        match &self.method {
+            SeedMethod::Kmers { canonical, .. }
+            | SeedMethod::Minimizers { canonical, .. }
+            | SeedMethod::Syncmers { canonical, .. } => *canonical,
+            SeedMethod::Spaced { policy, .. } => policy.is_some(),
+        }
+    }
+
     /// Number of bases in a key. Equivalent to [`weight`](Self::weight).
     pub fn k(&self) -> usize {
         self.weight()

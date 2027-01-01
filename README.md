@@ -269,7 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Sequence graphs
 
-A `GraphSeedIndex` has the seeds of segments that are joined by links, **including the seeds that cross links**. A hit gives the number of a segment, a start in it and the strand.
+A `GraphSeedIndex` has the seeds of segments that are joined by links, **including the seeds that cross links**. A hit gives the number of a segment, a start in it and the strand of the key.
 
 ```rust
 use bitloom::seed_index::{SeedSpec, SyncmerRule, graph::GraphSeedIndex};
@@ -298,7 +298,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- **Graph:** Number the segments in increasing order. They are ASCII or packed, and not empty. Links go from the end of a segment to the begin of another or of the same one, without overlap. Cycles are fine. Links to the other strand of a segment are not supported.
+- **Graph:** Number the segments in increasing order. They are ASCII or packed, and not empty. Links go from the end of a segment to the begin of another or of the same one, without overlap. Cycles are fine.
+- **Both strands:** Use `Segments::both_strands()` if links also join reverse complements. Segments then have even numbers, and `n + 1` names the reverse complement of segment `n`, in links as well as in hits. `L 1 + 2 - 0M` of a GFA file becomes `link(2, 5)`, with the segments numbered 2 and 4. Seeds have to be canonical, and each has a hit at one of its two ends.
 - **Seeds:** Any `SeedSpec`. A minimizer depends on the bases next to it, and those differ between branches. So every walk of `k + w - 1` bases selects its own, and all of them are in the index.
 - **Branches:** A hit tells where a seed begins, not which way it goes on. Settle that with an alignment.
 - **Limit:** A start with more than `max_walks` ways to go on adds no hits and is named in `skipped`. From every other start, all seeds of its walks are there. Begin with 256, or with 4096 if `spec.window()` is more than about 32 bases. `graph.skipped(spec.window(), max_walks)` counts such starts without an index.
