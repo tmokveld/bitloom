@@ -28,7 +28,7 @@
 //!
 //! Closed syncmers leave no large gaps: of any `k - s` k-mers in a row at least one is
 //! kept, if they have no break. Two records that share `2 * k - s - 1` bases therefore
-//! share a syncmer. Open syncmers promise nothing like that. But they overlap less, so
+//! share a syncmer. Open syncmers promise nothing of use here. But they overlap less, so
 //! that equally many of them cover more of a record.
 //!
 //! # Hits

@@ -34,6 +34,17 @@ mod suffix;
 pub mod syncmer;
 mod window;
 
+/// The examples of these pages, which run as tests.
+#[cfg(doctest)]
+mod proofs {
+    #[doc = include_str!("../docs/proofs/gaps.md")]
+    mod gaps {}
+    #[doc = include_str!("../docs/proofs/graph.md")]
+    mod graph {}
+    #[doc = include_str!("../docs/proofs/strands.md")]
+    mod strands {}
+}
+
 /// The instructions this build packs and extracts with, such as `neon`,
 /// `ssse3`, `sse2` or `simd128`, and `portable` without the `simd` feature
 /// or on other targets. The choice is made at compile time.

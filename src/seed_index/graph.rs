@@ -106,7 +106,8 @@
 //! | K-mers, a mask | [`SeedSpec::span`]: every start has a seed |
 //! | Minimizers | [`SeedSpec::window`], `k + w - 1` |
 //! | Closed syncmers | `2 * k - s - 1` |
-//! | Open syncmers, or any seeds with a [sample](crate::sample) | no length is enough |
+//! | Open syncmers | `65_536 * (k - s) + s` at most, too many to be of use |
+//! | Any seeds with a [sample](crate::sample) | no length is enough |
 //!
 //! Canonical settings cover reads of both strands, the others only reads in the direction of
 //! the links. A minimizer from the other strand can begin elsewhere in the same window, with

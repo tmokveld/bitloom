@@ -142,7 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Fewer k-mers:** `modulo(k, w)` instead of `new(k, w)` selects fewer from the same windows if `k` is at least `w + 5`, with the same promise. On random DNA it keeps about 12% instead of 17% with `k` of 31 and `w` of 11. These are known as mod-minimizers.
 - **Order:** The documentation of the `minimizer` module defines the hash and how ties are settled. Both are part of the interface, so selected k-mers can be stored. The two scanners select different k-mers, and so do `new` and `modulo`: use one of them, with the same `k` and `w`, for everything you compare.
 - **Repeats:** Every window decides by itself, also between equal k-mers. In a tandem repeat that is longer than a window, with a unit of up to `w` bases, at least one k-mer per unit is selected. In a run of one base every window selects another k-mer.
-- **Canonical k-mers:** Starts can go back and the same start can come again, which is rare outside of repeats. An odd `k + w - 1` is slightly faster than an even one.
+- **Canonical k-mers:** Starts can go back and the same start can come again, which is rare outside of repeats. An odd `k + w - 1` is slightly faster than an even one, and with it the starts on the other strand are [always mirrored](docs/proofs/strands.md).
 - **Scanners:** They reuse buffers and take `&mut self`. Give each thread a clone.
 - **Starts only** — For minimizers and syncmers, `append_positions` writes `u32` starts to a reusable vector and returns the slice it added. Records longer than `u32::MAX` bases give `RecordTooLong` and leave the vector unchanged. Use `scan` for `usize` starts.
 
@@ -171,7 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | | Closed | Open |
 | --- | --- | --- |
 | Kept on random DNA | about 2 in `k - s + 1` | about 1 in `k - s + 1` |
-| Gaps | of any `k - s` k-mers in a row without a break at least one is kept | no limit |
+| Gaps | of any `k - s` k-mers in a row without a break at least one is kept | [no useful limit](docs/proofs/gaps.md) |
 | Lengths | `s` is less than `k` | the same, and `k - s` is even |
 
 - **Strands:** `SyncmerScanner` reads one strand. `CanonicalSyncmerScanner` keeps a k-mer exactly if it keeps its reverse complement, without exceptions.
@@ -303,7 +303,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Seeds:** Any `SeedSpec`. A minimizer depends on the bases next to it, and those differ between branches. So every walk of `k + w - 1` bases selects its own, and all of them are in the index.
 - **Branches:** A hit tells where a seed begins, not which way it goes on. Settle that with an alignment.
 - **Limit:** A start with more than `max_walks` ways to go on adds no hits and is named in `skipped`. From every other start, all seeds of its walks are there. Begin with 256, or with 4096 if `spec.window()` is more than about 32 bases. `graph.skipped(spec.window(), max_walks)` counts such starts without an index.
-- **No hit, no match:** If nothing was skipped, an exact match without breaks cannot be missed from `span` bases on with k-mers or a mask, from `k + w - 1` on with minimizers, and from `2 * k - s - 1` on with closed syncmers. Open syncmers and samples promise no length. Use canonical settings for reads of both strands.
+- **No hit, no match:** If nothing was skipped, an exact match without breaks cannot be missed from `span` bases on with k-mers or a mask, from `k + w - 1` on with minimizers, and from `2 * k - s - 1` on with closed syncmers. Open syncmers promise no useful length, and samples none. Use canonical settings for reads of both strands. [Why this holds](docs/proofs/graph.md).
 - **Files:** `read_from_checked` takes the settings and the graph, and refuses a file made with others before it loads the tables. The graph itself is not in the file.
 
 ## Postings
@@ -425,6 +425,10 @@ fn main() -> Result<(), Error> {
 - **Direct scans** — Every scanner accepts a view. `DnaKmerScanner` skips exactly the windows containing breaks, without decoding or allocating. Slice records separately: packing concatenated data does not mark record boundaries.
 - **Other layouts:** `dna::pack_codes` writes the digits of any `format` into your own buffers, and `PackedDna::from_codes` reads them back.
 - **Choosing a path:** For one pass over ASCII, start with `DnaKmers` or a scanner. Pack to reduce retained storage, take many subviews or reuse a record across widths. If all bases are known to be valid, `PackedDna::encode_trusted` and `Record::Trusted` skip the check. `simd` changes neither the stored bytes nor the order of callbacks. Compare the full workload: a faster reduction need not speed up writing every hit or repay construction.
+
+## Proofs
+
+[Worked examples and proofs](docs/proofs/README.md) explain what the definitions do not show at once: how long a match can be without a syncmer, what the other strand selects, and when a lookup in a graph can miss a match.
 
 ## Local development
 

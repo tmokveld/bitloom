@@ -342,6 +342,63 @@ fn closed_leaves_no_large_gaps() {
     }
 }
 
+/// All words of `n` bases.
+fn words(n: usize) -> impl Iterator<Item = Vec<u8>> {
+    let base = |code: usize, i| b"ACGT"[code >> (2 * i) & 3];
+    (0..1 << (2 * n)).map(move |code| (0..n).rev().map(|i| base(code, i)).collect())
+}
+
+/// The most bases that any sequence can have without a break and without a hit, on one strand
+/// and canonical. There have to be limits.
+fn longest_gaps(k: usize, s: usize, open: bool) -> [usize; 2] {
+    let Scanners(mut forward, mut canonical) = Scanners::new(k, s, open);
+    let mut hits = [Vec::new(), Vec::new()];
+    for word in words(k) {
+        for hits in &mut hits {
+            hits.push(false);
+        }
+        forward.scan(&word, |_, _| *hits[0].last_mut().unwrap() = true);
+        canonical.scan(&word, |_, _, _| *hits[1].last_mut().unwrap() = true);
+    }
+    hits.map(|hits| {
+        // Whether a gap can end with these `k - 1` bases, for longer and longer gaps.
+        let mut ends = vec![true; hits.len() / 4];
+        let mut gap = k - 2;
+        while ends.contains(&true) {
+            gap += 1;
+            let mut next = vec![false; ends.len()];
+            for (code, _) in hits.iter().enumerate().filter(|(_, hit)| !**hit) {
+                next[code % ends.len()] |= ends[code / 4];
+            }
+            ends = next;
+        }
+        gap
+    })
+}
+
+// The claims of `docs/proofs/gaps.md`, for all sequences there are.
+#[test]
+fn longest_gaps_are_as_claimed() {
+    for (k, s, gaps, enough) in [
+        (3, 1, [8, 4], [9, 5]),
+        (5, 1, [16, 8], [17, 9]),
+        (4, 2, [14, 10], [34, 22]),
+        (6, 2, [38, 26], [66, 42]),
+        (7, 3, [54, 46], [259, 131]),
+    ] {
+        let closed = longest_gaps(k, s, false);
+        assert_eq!(closed, [2 * k - s - 2; 2], "closed, k {k}, s {s}");
+        assert_eq!(longest_gaps(k, s, true), gaps, "open, k {k}, s {s}");
+        let claimed = [false, true].map(|canonical| {
+            let mut ranks: Vec<_> = words(s).map(|word| rank(&word, canonical)).collect();
+            ranks.sort_unstable();
+            ranks.dedup();
+            ranks.len() * (k - s) + s
+        });
+        assert_eq!(claimed, enough, "open, k {k}, s {s}");
+    }
+}
+
 // Kept k-mers may be stored, so they must not change from version to version.
 #[test]
 fn order_is_fixed() {
