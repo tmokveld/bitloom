@@ -6,6 +6,7 @@ use super::search::base;
 use crate::dna::Record;
 use crate::records::Records;
 use crate::segments::{self, Segments};
+use core::hint::black_box;
 use core::iter::FusedIterator;
 use core::ops::Range;
 use core::{fmt, ptr};
@@ -308,6 +309,10 @@ impl GraphFmIndex {
             count += usize::from(search.goes_on());
         }
         while count > 0 {
+            // A jump that is foreseen wrongly can only be taken back once its line is there.
+            // So read all lines of this round first, which takes no jumps.
+            let rows = active[..count].iter().map(|&i| searches[usize::from(i)].rows);
+            black_box(rows.fold(0, |sum, rows| sum ^ self.lines.touch(rows)));
             let mut left = 0;
             for at in 0..count {
                 let i = active[at];

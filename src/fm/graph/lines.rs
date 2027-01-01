@@ -279,6 +279,12 @@ impl Lines {
         self.dense[line.bits() + (EDGE / LAST) as usize].0[base][half]
     }
 
+    /// Read from the lines of some rows, so that they are in the cache soon.
+    #[inline(always)]
+    pub(super) fn touch(&self, rows: (usize, usize)) -> u32 {
+        self.lines[rows.0 / ROWS].middle[0] ^ self.lines[rows.1 / ROWS].middle[0]
+    }
+
     /// The sources of edges with `base` into the rows from `low` to before `high`, of which
     /// there is one. Also whether a row in the line of the first one was cut.
     #[inline(always)]
