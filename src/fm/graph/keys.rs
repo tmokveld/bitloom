@@ -64,6 +64,49 @@ impl Keys {
     pub(super) fn rows(&self) -> usize {
         self.len.len()
     }
+
+    /// Groups of rows that are the `same` and share what no other row does, as the first one,
+    /// the one behind them and the length of their new key. A row can be alone. Only rows with
+    /// `may` are in one.
+    fn groups(
+        &self,
+        may: impl Fn(usize) -> bool,
+        same: impl Fn(usize, usize) -> bool,
+    ) -> Vec<(u32, u32, u32)> {
+        let rows = self.rows();
+        let shared = |row: usize| self.shared.get(row).copied().unwrap_or(0);
+        let mut groups = Vec::new();
+        let mut todo = Vec::new();
+        let mut begin = 0;
+        while begin < rows {
+            let mut end = begin + 1;
+            if may(begin) {
+                while end < rows && may(end) && same(begin, end) {
+                    end += 1;
+                }
+                todo.push((begin, end));
+            }
+            while let Some((begin, end)) = todo.pop() {
+                let around = shared(begin).max(shared(end));
+                let inside = (begin + 1..end).map(shared).min();
+                if inside.is_none_or(|inside| inside > around) {
+                    groups.push((begin as u32, end as u32, around + 1));
+                    continue;
+                }
+                // None of the groups goes across one of these.
+                let mut last = end;
+                for row in (begin + 1..end).rev() {
+                    if Some(shared(row)) == inside {
+                        todo.push((row, last));
+                        last = row;
+                    }
+                }
+                todo.push((begin, last));
+            }
+            begin = end;
+        }
+        groups
+    }
 }
 
 /// From every place to its rows.
@@ -137,6 +180,47 @@ impl Paths {
         }
     }
 
+    /// Row, start and last place of all open paths, in order.
+    fn open(&self) -> Vec<(u32, u32, u32)> {
+        let open = self.many.iter().filter(|path| path.2 != SETTLED);
+        let mut open: Vec<_> = open.map(|path| (path.1, path.0, path.2)).collect();
+        open.sort_unstable();
+        open
+    }
+
+    /// Replace the paths that are listed by `many`, and the row of each other place by `new`.
+    fn renumber(&mut self, mut many: Vec<(u32, u32, u32)>, new: &[u32]) {
+        many.sort_unstable();
+        many.dedup();
+        for (place, at) in self.at.iter_mut().enumerate() {
+            let listed = self.listed[place / 64] >> (place % 64) & 1 == 1;
+            if !listed && *at != NONE {
+                *at = new[*at as usize];
+            }
+        }
+        // A place that has one settled row left needs no list.
+        let mut kept = 0;
+        let mut from = 0;
+        while from < many.len() {
+            let start = many[from].0;
+            let count = many[from..]
+                .iter()
+                .take_while(|path| path.0 == start)
+                .count();
+            if count == 1 && many[from].2 == SETTLED {
+                self.at[start as usize] = many[from].1;
+                self.listed[start as usize / 64] &= !(1 << (start % 64));
+            } else {
+                self.at[start as usize] = kept as u32;
+                many.copy_within(from..from + count, kept);
+                kept += count;
+            }
+            from += count;
+        }
+        many.truncate(kept);
+        self.many = many;
+    }
+
     fn count(&self, place: u32) -> u64 {
         if place == END || !self.is_listed(place) {
             1
@@ -187,16 +271,26 @@ impl Least {
 }
 
 /// Make open keys twice as long, with at most `limit` paths. Returns `false` if nothing but the
-/// row of the end is open.
-pub(super) fn double(keys: &mut Keys, paths: &mut Paths, text: &Text, limit: u32) -> bool {
-    // Row, start and last place of open paths.
-    let open = paths.many.iter().filter(|path| path.2 != SETTLED);
-    let mut open: Vec<_> = open.map(|path| (path.1, path.0, path.2)).collect();
+/// row of the end is open, and `None` if some keys have to be cut but `may_cut` is not set.
+pub(super) fn double(
+    keys: &mut Keys,
+    paths: &mut Paths,
+    text: &Text,
+    limit: u32,
+    may_cut: bool,
+) -> Option<bool> {
+    let mut open = paths.open();
     if open.is_empty() {
-        return false;
+        return Some(false);
     }
-    open.sort_unstable();
-    let cut = cuts(paths, text, &open, limit);
+    let mut cut = cuts(paths, text, &open, limit);
+    if !cut.is_empty() && join(keys, paths) {
+        open = paths.open();
+        cut = cuts(paths, text, &open, limit);
+    }
+    if !cut.is_empty() && !may_cut {
+        return None;
+    }
     let old = core::mem::replace(
         keys,
         Keys {
@@ -271,34 +365,57 @@ pub(super) fn double(keys: &mut Keys, paths: &mut Paths, text: &Text, limit: u32
     }
     let settled = paths.many.iter().filter(|path| path.2 == SETTLED);
     many.extend(settled.map(|path| (path.0, new[path.1 as usize], SETTLED)));
-    many.sort_unstable();
-    for (place, at) in paths.at.iter_mut().enumerate() {
-        let listed = paths.listed[place / 64] >> (place % 64) & 1 == 1;
-        if !listed && *at != NONE {
-            *at = new[*at as usize];
+    paths.renumber(many, &new);
+    Some(true)
+}
+
+/// Make one row of settled ones that have the same only start and share what no other row does.
+/// Returns whether there are any. Whatever follows the new key, there is no other start to tell
+/// this one from.
+fn join(keys: &mut Keys, paths: &mut Paths) -> bool {
+    const SEVERAL: u32 = NONE - 1;
+    let mut starts = vec![NONE; keys.rows()];
+    for (place, &row) in paths.at.iter().enumerate() {
+        if row != NONE && !paths.is_listed(place as u32) {
+            starts[row as usize] = if starts[row as usize] == NONE {
+                place as u32
+            } else {
+                SEVERAL
+            };
         }
     }
-    // A place that has one settled row left needs no list.
-    let mut kept = 0;
-    let mut from = 0;
-    while from < many.len() {
-        let start = many[from].0;
-        let count = many[from..]
-            .iter()
-            .take_while(|path| path.0 == start)
-            .count();
-        if count == 1 && many[from].2 == SETTLED {
-            paths.at[start as usize] = many[from].1;
-            paths.listed[start as usize / 64] &= !(1 << (start % 64));
-        } else {
-            paths.at[start as usize] = kept as u32;
-            many.copy_within(from..from + count, kept);
-            kept += count;
-        }
-        from += count;
+    for &(start, row, _) in paths.many.iter().filter(|path| path.2 == SETTLED) {
+        let of = &mut starts[row as usize];
+        *of = if *of == NONE { start } else { SEVERAL };
     }
-    many.truncate(kept);
-    paths.many = many;
+    let groups = keys.groups(|row| starts[row] < SEVERAL, |a, b| starts[a] == starts[b]);
+    let mut groups = groups.iter().filter(|group| group.1 - group.0 > 1);
+    let mut next = groups.next();
+    if next.is_none() {
+        return false;
+    }
+    let mut new = vec![0; keys.rows()];
+    let (mut row, mut count) = (0, 0);
+    while row < keys.rows() {
+        let (mut end, mut len) = (row + 1, keys.len[row]);
+        if let Some(group) = next
+            && group.0 as usize == row
+        {
+            (end, len) = (group.1 as usize, group.2);
+            next = groups.next();
+        }
+        new[row..end].fill(count as u32);
+        (keys.len[count], keys.shared[count]) = (len, keys.shared[row]);
+        keys.state[count] = keys.state[row];
+        count += 1;
+        row = end;
+    }
+    keys.len.truncate(count);
+    keys.shared.truncate(count);
+    keys.state.truncate(count);
+    let many = paths.many.iter();
+    let many = many.map(|path| (path.0, new[path.1 as usize], path.2));
+    paths.renumber(many.collect(), &new);
     true
 }
 
@@ -462,38 +579,8 @@ impl Rows {
     /// Make one row of those without a mark that have equal starts and share what no other row
     /// does. Every row without a mark gets the shortest key that tells it from others.
     pub(super) fn merge(&mut self) {
-        let rows = self.len();
-        let shared = |row: usize| self.keys.shared.get(row).copied().unwrap_or(0);
-        let mut groups = Vec::new();
-        let mut todo = Vec::new();
-        let mut begin = 0;
-        while begin < rows {
-            let mut end = begin + 1;
-            if !self.keys.is_cut(begin) {
-                while end < rows && !self.keys.is_cut(end) && self.of(begin) == self.of(end) {
-                    end += 1;
-                }
-                todo.push((begin, end));
-            }
-            while let Some((begin, end)) = todo.pop() {
-                let around = shared(begin).max(shared(end));
-                let inside = (begin + 1..end).map(shared).min();
-                if inside.is_none_or(|inside| inside > around) {
-                    groups.push((begin as u32, end as u32, around + 1));
-                    continue;
-                }
-                // None of the groups goes across one of these.
-                let mut last = end;
-                for row in (begin + 1..end).rev() {
-                    if Some(shared(row)) == inside {
-                        todo.push((row, last));
-                        last = row;
-                    }
-                }
-                todo.push((begin, last));
-            }
-            begin = end;
-        }
+        let same = |row: usize, other: usize| self.of(row) == self.of(other);
+        let groups = self.keys.groups(|row| !self.keys.is_cut(row), same);
         self.group(&groups);
     }
 

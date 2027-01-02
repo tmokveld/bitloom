@@ -140,7 +140,7 @@ fn kmers_are_as_in_the_index_of_seeds() {
 /// 40 sites in a row with as many walks as bases allow. The number of paths stays within the
 /// limit, no match is lost, and what is said to be exact is. Returns how many keys were cut, how
 /// many patterns are surely found, and how many at a wrong place too.
-fn dense_region(choices: usize, apart: usize, order: usize) -> [usize; 3] {
+fn dense_region(choices: usize, apart: usize, order: usize, often: usize) -> [usize; 3] {
     let mut draw = random(104 + (16 * choices + apart) as u32);
     let mut graph = Plain::default();
     let mut add = |text: Vec<u8>| {
@@ -169,7 +169,7 @@ fn dense_region(choices: usize, apart: usize, order: usize) -> [usize; 3] {
     links.extend(ends.iter().map(|&end| (end, last)));
     graph.links = links;
     let bases: usize = graph.texts.values().map(Vec::len).sum();
-    let limit = 8 * bases;
+    let limit = often * bases;
     let index = GraphFmIndex::build(&graph.segments(), order, limit).unwrap();
     let checked = index.with_graph(&graph.segments()).unwrap();
     // And the row of the end.
@@ -207,25 +207,35 @@ fn dense_region(choices: usize, apart: usize, order: usize) -> [usize; 3] {
 #[test]
 fn dense_regions_of_two() {
     for order in [64, 256] {
-        let [cuts, _, wrong] = dense_region(2, 1, order);
+        let [cuts, _, wrong] = dense_region(2, 1, order, 8);
         assert!(cuts > 0 && wrong > 0);
         // With more bases between two sites, no key needs more than one start.
         for apart in 2..=4 {
-            let [cuts, sure, wrong] = dense_region(2, apart, order);
+            let [cuts, sure, wrong] = dense_region(2, apart, order, 8);
             assert!(cuts == 0 && sure > 10 && wrong == 0);
         }
     }
+}
+
+/// Most keys of 16 bases have one start here. So these are enough if those next to each other
+/// become one, while walks of 32 bases are far too many.
+#[test]
+fn a_dense_region_without_cuts() {
+    let [cuts, ..] = dense_region(2, 1, 256, 2000);
+    assert!(cuts > 0);
+    let [cuts, sure, wrong] = dense_region(2, 1, 256, 3000);
+    assert!(cuts == 0 && sure > 10 && wrong == 0);
 }
 
 #[test]
 fn dense_regions_of_four() {
     for order in [64, 256] {
         for apart in 1..=2 {
-            let [cuts, _, wrong] = dense_region(4, apart, order);
+            let [cuts, _, wrong] = dense_region(4, apart, order, 8);
             assert!(cuts > 0 && wrong > 0);
         }
         for apart in 3..=4 {
-            let [cuts, sure, _] = dense_region(4, apart, order);
+            let [cuts, sure, _] = dense_region(4, apart, order, 8);
             assert!(cuts > 0 && sure > 0);
         }
     }

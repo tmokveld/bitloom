@@ -534,7 +534,7 @@ fn small_graphs(seed: u32) {
     let mut draw = random(seed);
     let mut seen = Seen::default();
     // Those with both strands have twice as many bases.
-    for _ in 0..400 - 200 * (seed % 2) {
+    for _ in 0..600 - 300 * (seed % 2) {
         let mut graph = if seed.is_multiple_of(2) {
             small(&mut draw)
         } else {
@@ -553,7 +553,7 @@ fn small_graphs(seed: u32) {
     }
     let common = seen.inexact > 10_000 && seen.cut > 60 && seen.several > 400;
     assert!(
-        common && seen.closed > 20 && seen.closed_again > 1,
+        common && seen.closed > 20 && seen.closed_again > 0,
         "{seen:?}"
     );
 }

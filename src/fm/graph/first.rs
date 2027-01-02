@@ -134,12 +134,8 @@ impl<'t> Walks<'t> {
     }
 }
 
-/// The table of the first keys. `None` if even the shortest walks are more than `limit`.
-pub(super) fn keys(text: &Text, k: u32, limit: u32) -> Option<(Keys, Paths)> {
-    debug_assert!(0 < k && k <= MOST);
-    let heads: Vec<_> = (0..text.strands()).map(|i| text.head(i)).collect();
-    let counts = Counts::new(text, &heads, k);
-    // For each power of two how many walks there are if no place is followed for more.
+/// For each power of two how many walks of `k` bases there are if no place is followed for more.
+fn totals(text: &Text, counts: &Counts, k: u32) -> [u64; 33] {
     let mut totals = [0u64; 33];
     Walks::each(text, |strand, _, _, len, goes_on| {
         if len >= k || !goes_on {
@@ -162,7 +158,21 @@ pub(super) fn keys(text: &Text, k: u32, limit: u32) -> Option<(Keys, Paths)> {
             *total += 1;
         }
     });
+    totals
+}
+
+/// The table of the first keys, of `k` bases. If there are more walks than `limit`, some keys
+/// are cut, or there is no table without `cut`. There is none either if even the shortest walks
+/// are too many.
+pub(super) fn keys(text: &Text, k: u32, limit: u32, cut: bool) -> Option<(Keys, Paths)> {
+    debug_assert!(0 < k && k <= MOST);
+    let heads: Vec<_> = (0..text.strands()).map(|i| text.head(i)).collect();
+    let counts = Counts::new(text, &heads, k);
+    let totals = totals(text, &counts, k);
     let power = totals.iter().rposition(|&total| total <= limit.into())?;
+    if power < totals.len() - 1 && !cut {
+        return None;
+    }
     let mut walks = Walks {
         text,
         heads,

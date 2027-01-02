@@ -82,7 +82,7 @@ fn indexes(long: bool) -> [GraphFmIndex; 2] {
     let bases = super::bases(&graph);
     let index = |limit| GraphFmIndex::build(&graph.segments(), 16, limit).unwrap();
     // With less, hardly any row is left.
-    let (cut, whole) = (index(bases * 7 / 4), index(100 * bases));
+    let (cut, whole) = (index(bases * 5 / 4), index(100 * bases));
     assert!(cut.cuts() > 0 && whole.cuts() == 0);
     [cut, whole]
 }

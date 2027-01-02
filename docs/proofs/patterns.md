@@ -85,7 +85,9 @@ fn main() -> Result<(), Error> {
 
 ## Cuts
 
-A base that differs here and there adds few keys. But walks multiply: with two choices at each of 40 bases in a row, 2<sup>40</sup> walks begin in front of them. No index can keep them all. So `limit` bounds how many are kept at one time. What does not fit is **cut**: these walks are followed less far. What they spell until then becomes the key of every place where it begins, and the key is marked unless it has one place.
+A base that differs here and there adds few keys. But walks multiply: with two choices at each of 40 bases in a row, 2<sup>40</sup> walks begin in front of them. Most of these need not be followed to their end. Once a place is the only one with a key, no base behind it can tell it from another, and keys next to each other with the same only place become one. What counts are the walks that begin as others do elsewhere.
+
+If even these are too many, `limit` bounds how many are kept at one time. What does not fit is **cut**: these walks are followed less far. What they spell until then becomes the key of every place where it begins, and the key is marked unless it has one place.
 
 So a cut also concerns places far from the region. How many depends on what the region spells:
 

@@ -66,7 +66,8 @@
 //!
 //! # Order and limit
 //!
-//! Begin with an order of 256 and a limit of four times the number of bases in all strands.
+//! Begin with an order of 256 and a limit of four times the number of bases in all strands, or
+//! of five million if that is more.
 //!
 //! - **The order** is rounded up to a power of two. A higher one costs little, since most
 //!   places can be told apart by a few bases. Building for 256 takes up to one and a half
@@ -74,8 +75,8 @@
 //!   since it tells more repeats apart.
 //! - **The limit** is how many walks the builder keeps at one time, over the whole graph. It
 //!   bounds the memory for building, at about 70 bytes for each. What does not fit is cut:
-//!   these walks are followed less far than the order. Nothing is cut for a base that differs
-//!   here and there, or even at every second base, with two choices each.
+//!   these walks are followed less far than the order. Nothing is cut for bases that differ
+//!   here and there, and in a chromosome not even for 40 in a row with two choices each.
 //! - **Cuts** depend on the graph, the order and the limit alone.
 //!   [`cuts`](GraphFmIndex::cuts) counts them. A few thousand in a large graph hardly matter.
 //!   But a region with every choice at each of many bases in a row spells all short words, so
@@ -145,7 +146,7 @@ use core::hint::black_box;
 use core::iter::FusedIterator;
 use core::ops::Range;
 use core::{fmt, ptr};
-use keys::{Edges, Rows};
+use keys::{Edges, Keys, Paths, Rows};
 use lines::Lines;
 use starts::{Starts, Stored};
 use std::vec;
@@ -225,14 +226,29 @@ impl Built {
         let (text, records) = Text::new(graph)?;
         // No row may have the number that stands for none.
         let limit = limit.min(u32::MAX as usize - 2) as u32;
-        let mut k = order.min(first);
-        let Some((mut keys, mut paths)) = first::keys(&text, k, limit) else {
+        let k = order.min(first);
+        let grow = |k: u32, first: Option<(Keys, Paths)>, cut: bool| {
+            let (mut keys, mut paths) = first?;
+            let mut k = k;
+            while k < order && keys::double(&mut keys, &mut paths, &text, limit, cut)? {
+                k *= 2;
+            }
+            Some((keys, paths))
+        };
+        let first = |k: u32, cut: bool| first::keys(&text, k, limit, cut);
+        let whole = first(k, false);
+        let grown = if whole.is_some() {
+            grow(k, whole, true)
+        } else {
+            // Many walks of half the length are the only ones with their key, and need not be
+            // followed. That can be enough to cut none.
+            let half = (k / 2).max(1);
+            grow(half, first(half, false), false).or_else(|| grow(k, first(k, true), true))
+        };
+        let Some((keys, paths)) = grown else {
             let bases = text.bases();
             return Err(Error::Limit { bases });
         };
-        while k < order && keys::double(&mut keys, &mut paths, &text, limit) {
-            k *= 2;
-        }
         let mut rows = Rows::new(keys, paths);
         rows.merge();
         let (edges, passes) = rows.close(&text);
