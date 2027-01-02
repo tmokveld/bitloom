@@ -10,6 +10,7 @@ use crate::seed_index::graph::tests::{Plain, small, small_with_both, spell};
 use crate::segments;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod file;
 mod others;
 
 type Places = BTreeSet<(usize, usize)>;
@@ -308,7 +309,10 @@ fn check(
         .map(|(rows, exact)| (slow.places(rows), exact));
     let answers: Vec<_> = answers.collect();
     let most = built.order as usize;
-    let index = GraphFmIndex::from_built(built, graph.segments().digest().unwrap()).unwrap();
+    let index = GraphFmIndex::from_built(built, &graph.segments()).unwrap();
+    assert_eq!((index.order(), index.cuts()), (most, cuts));
+    // All of this is asked of an index from a file.
+    let index = file::reload(&index);
     assert_eq!((index.order(), index.cuts()), (most, cuts));
     let checked = index.with_graph(&graph.segments()).unwrap();
     for (pattern, answer) in patterns.iter().zip(&answers) {

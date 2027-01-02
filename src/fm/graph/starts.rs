@@ -59,6 +59,29 @@ impl Stored {
         fits.then_some(Self { places, lists, end })
     }
 
+    /// Whether every number that can be asked for has a meaning, and every start is before the
+    /// end. Whether they are the right ones is not checked.
+    pub(super) fn is_sound(&self, rows: usize) -> bool {
+        let (mut at, mut sound) = (0, self.places.marks_are_sound(rows));
+        for &number in &self.places.places {
+            let Some(list) = number.checked_sub(self.end) else {
+                continue;
+            };
+            // The lists are in the order of the rows, without anything between them.
+            let list = list as usize;
+            let Some((&len, rest)) = self.lists.get(list..).and_then(<[u32]>::split_first) else {
+                return false;
+            };
+            let Some(starts) = rest.get(..len as usize) else {
+                return false;
+            };
+            sound &= list == at && starts.len() > 1 && starts.is_sorted_by(|a, b| a < b);
+            sound &= starts.last().is_some_and(|&last| last < self.end);
+            at = list + 1 + starts.len();
+        }
+        sound && at == self.lists.len()
+    }
+
     /// The starts of a row if they are stored.
     #[inline(always)]
     pub(super) fn get(&self, row: usize) -> Option<u32> {

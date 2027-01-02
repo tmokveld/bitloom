@@ -4,6 +4,7 @@ use super::MANY;
 use super::places::STEP;
 use super::search::base;
 use crate::dna::Record;
+pub use crate::file::ReadError;
 use crate::records::Records;
 use crate::segments::{self, Segments};
 use core::hint::black_box;
@@ -16,6 +17,7 @@ use starts::{Starts, Stored};
 use std::vec;
 use text::{END, Text};
 
+mod file;
 mod first;
 mod keys;
 mod lines;
@@ -72,6 +74,8 @@ struct Built {
     records: Records,
     /// How long patterns can be.
     order: u32,
+    /// The most paths at one time.
+    limit: u32,
     /// How often keys had to be made shorter because of the keys behind them.
     #[cfg_attr(not(test), expect(dead_code))]
     passes: usize,
@@ -104,6 +108,7 @@ impl Built {
             text,
             records,
             order,
+            limit,
             passes,
         })
     }
@@ -116,6 +121,9 @@ pub struct GraphFmIndex {
     stored: Stored,
     records: Records,
     order: u32,
+    limit: u32,
+    /// Whether the graph has both strands.
+    both: bool,
     /// Of the graph.
     digest: u64,
 }
@@ -205,19 +213,17 @@ impl GraphFmIndex {
     /// Returns an [`Error`] if the graph is not sound or too large, or if the numbers are not
     /// possible.
     pub fn build(graph: &Segments<'_>, order: usize, limit: usize) -> Result<Self, Error> {
-        Self::from_built(
-            Built::new(graph, order, limit, first::MOST)?,
-            graph.digest()?,
-        )
+        Self::from_built(Built::new(graph, order, limit, first::MOST)?, graph)
     }
 
-    fn from_built(built: Built, digest: u64) -> Result<Self, Error> {
+    fn from_built(built: Built, graph: &Segments<'_>) -> Result<Self, Error> {
         let Built {
             rows,
             edges,
             text,
             records,
             order,
+            limit,
             ..
         } = built;
         let end = text.len() as u32;
@@ -227,19 +233,30 @@ impl GraphFmIndex {
         let lens = cuts.iter().map(|&row| rows.keys.len[row as usize]);
         let lens = lens.collect();
         let lines = Lines::new(&edges, cuts, lens);
+        // A file has one more number for each base.
+        if lines.later.iter().map(Vec::len).sum::<usize>() > u32::MAX as usize - 4 {
+            return Err(Error::TooLarge);
+        }
         let stored = Stored::new(&rows, &edges.edges, &lines, end).ok_or(Error::TooLarge)?;
         Ok(Self {
             lines,
             stored,
             records,
             order,
-            digest,
+            limit,
+            both: graph.has_both(),
+            digest: graph.digest()?,
         })
     }
 
     /// The most bases for which an answer can be [`exact`](Found::exact).
     pub fn order(&self) -> usize {
         self.order as usize
+    }
+
+    /// The limit with which the index was built, or 2^32 - 3 if that is less.
+    pub fn limit(&self) -> usize {
+        self.limit as usize
     }
 
     /// How many keys are shorter than it takes to tell their starts apart.
@@ -311,7 +328,9 @@ impl GraphFmIndex {
         while count > 0 {
             // A jump that is foreseen wrongly can only be taken back once its line is there.
             // So read all lines of this round first, which takes no jumps.
-            let rows = active[..count].iter().map(|&i| searches[usize::from(i)].rows);
+            let rows = active[..count]
+                .iter()
+                .map(|&i| searches[usize::from(i)].rows);
             black_box(rows.fold(0, |sum, rows| sum ^ self.lines.touch(rows)));
             let mut left = 0;
             for at in 0..count {
@@ -358,6 +377,8 @@ impl GraphFmIndex {
         let mut finish = |i: usize, starts: &mut Vec<u32>| {
             starts.sort_unstable();
             starts.dedup();
+            // Only in a file made up on purpose one can be behind the end.
+            starts.truncate(starts.partition_point(|&start| start < self.stored.end));
             if !starts.is_empty() {
                 visit(i, starts);
             }
@@ -381,7 +402,6 @@ impl GraphFmIndex {
                 if number == END {
                     continue;
                 }
-                // Only in a file made up on purpose one can be behind the end.
                 match self.stored.starts(number) {
                     Starts::One(start) => starts.push(start.saturating_add(steps)),
                     Starts::Several(list) => {
@@ -423,8 +443,7 @@ impl GraphFmIndex {
 
     #[inline]
     fn place(&self, start: u32) -> Place {
-        // Only in a file made up on purpose it can be behind the end.
-        let (segment, start) = self.records.locate(start.min(self.stored.end - 1));
+        let (segment, start) = self.records.locate(start);
         Place { segment, start }
     }
 

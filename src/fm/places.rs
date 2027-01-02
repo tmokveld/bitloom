@@ -70,6 +70,14 @@ impl Places {
     /// Whether the numbers in all marks agree with their bits, so that every marked row has a
     /// place, and whether places are before `end`.
     pub(super) fn is_sound(&self, rows: usize, end: u64) -> bool {
+        let place =
+            |sound, &place: &u32| sound & (u64::from(place) < end) & place.is_multiple_of(STEP);
+        self.marks_are_sound(rows) && self.places.iter().fold(true, place)
+    }
+
+    /// Whether the numbers in all marks agree with their bits, so that every marked row has a
+    /// place.
+    pub(super) fn marks_are_sound(&self, rows: usize) -> bool {
         let (mut before, mut sound) = (0u64, true);
         for (Marks(marks), begin) in self.marks.iter().zip((0..).step_by(ROWS)) {
             sound &= marks[0] & below(COUNT) == before & below(COUNT);
@@ -80,9 +88,13 @@ impl Places {
             }
             before -= u64::from((marks[0] & below(COUNT)).count_ones());
         }
-        let place =
-            |sound, &place: &u32| sound & (u64::from(place) < end) & place.is_multiple_of(STEP);
-        sound && before == self.places.len() as u64 && self.places.iter().fold(true, place)
+        sound && before == self.places.len() as u64
+    }
+
+    /// Whether a row is marked.
+    pub(super) fn has(&self, row: usize) -> bool {
+        let i = COUNT + row % ROWS;
+        self.marks[row / ROWS].0[i / 64] >> (i % 64) & 1 == 1
     }
 
     /// The place of a row if it is stored.

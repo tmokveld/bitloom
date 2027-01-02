@@ -36,6 +36,7 @@ const ENVELOPE: u32 = 1;
 /// The numbers of all kinds of index.
 pub(crate) const POSTINGS: u32 = 1;
 pub(crate) const FM_INDEX: u32 = 2;
+pub(crate) const GRAPH_FM_INDEX: u32 = 3;
 
 /// Bytes that are converted together. They fit the second cache of a processor.
 pub(crate) const BUFFER: usize = 1 << 18;
@@ -55,7 +56,7 @@ pub enum ReadError {
     /// The input is something else.
     NotAnIndex,
     /// The input is another kind of index: 1 for [`postings`](crate::postings), 2 for an
-    /// [FM-index](crate::fm).
+    /// [FM-index](crate::fm), 3 for an [FM-index of a graph](crate::fm::graph).
     OtherKind(u32),
     /// The index has another version of the format. Build it again, or use a newer `bitloom`
     /// if it is newer.
@@ -75,6 +76,9 @@ impl fmt::Display for ReadError {
             Self::NotAnIndex => f.write_str("the input is not an index of bitloom"),
             Self::OtherKind(POSTINGS) => f.write_str("the input contains postings instead"),
             Self::OtherKind(FM_INDEX) => f.write_str("the input contains an FM-index instead"),
+            Self::OtherKind(GRAPH_FM_INDEX) => {
+                f.write_str("the input contains an FM-index of a graph instead")
+            }
             Self::OtherKind(found) => write!(f, "the input contains an index of kind {found}"),
             Self::Version(found) => {
                 write!(

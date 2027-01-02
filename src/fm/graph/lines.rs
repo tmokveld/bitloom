@@ -33,7 +33,7 @@ const FIRST: u32 = 0;
 const LAST: u32 = 2;
 
 /// The edges into 128 rows.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(align(64))]
 pub(super) struct Line {
     /// For each base the row behind the sources of edges before the middle of the line.
@@ -51,7 +51,7 @@ pub(super) struct Line {
 }
 
 /// For each base of a dense line the rows that have a first edge, or a last one.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 #[repr(align(64))]
 pub(super) struct Bits([[u64; 2]; 4]);
 
@@ -91,6 +91,99 @@ impl Line {
         self.entries[ENTRIES]
     }
 
+    /// A line with the edges into some rows, which are as [`Edges`] has them. `next` says what
+    /// is new behind these rows, and `behind` has for each base the row behind the sources so
+    /// far, which are counted on. If the line is dense, its bits are to be at `dense`.
+    fn new(
+        edges: &[u8],
+        next: u8,
+        behind: &mut [u32; 4],
+        dense: usize,
+    ) -> (Self, Option<[Bits; 2]>) {
+        let mut line = Self {
+            middle: [0; 4],
+            low: [0; 2],
+            high: [0; 2],
+            entries: [NONE; ENTRIES + 1],
+        };
+        let mut bits = [Bits::default(); 2];
+        let mut count = 0;
+        for i in 0..ROWS {
+            let (half, bit) = (i / HALF, 1 << (i % HALF));
+            let at = edges.get(i);
+            if i == HALF {
+                line.middle = *behind;
+                let goes_on = at.map_or(0, |at| !at >> 4);
+                line.entries[ENTRIES] |= u16::from(goes_on);
+            }
+            let Some(at) = at else {
+                // The bits of this row say that it has an edge with A. It counts, or counting
+                // down from the middle would take it off.
+                behind[0] = behind[0].wrapping_add(1);
+                bits.iter_mut().for_each(|bits| bits.0[0][half] |= bit);
+                continue;
+            };
+            // Whether the next edge with each base is the first one of its source, from this
+            // row on and from the next one on.
+            let (edge, new) = (at & 15, at >> 4);
+            let next = edges.get(i + 1).map_or(next, |at| at >> 4);
+            let (firsts, lasts) = (edge & new, edge & next);
+            let base = if edge != 0 { edge } else { new }.trailing_zeros();
+            if base > 3 {
+                line.entries[ENTRIES] |= DENSE;
+            }
+            line.low[half] |= bit * u64::from(base & 1);
+            line.high[half] |= bit * u64::from(base >> 1 & 1);
+            for other in 0..4u8 {
+                let (is_first, is_last) = (firsts >> other & 1, lasts >> other & 1);
+                let c = usize::from(other);
+                behind[c] = behind[c].wrapping_add(u32::from(is_first));
+                bits[0].0[c][half] |= bit * u64::from(is_first);
+                bits[1].0[c][half] |= bit * u64::from(is_last);
+                let counted = u8::from(u32::from(other) == base);
+                let (first, last) = (is_first + 1 - counted, is_last + 1 - counted);
+                if (first, last) != (1, 1) && i < ROWS - 1 {
+                    if count < ENTRIES {
+                        let place = (c << 7 | i) as u16;
+                        line.entries[count] = place << 7 | u16::from(last << 2 | first);
+                    }
+                    count += 1;
+                }
+            }
+        }
+        if count > ENTRIES {
+            line.entries[ENTRIES] |= DENSE;
+        }
+        if line.flags() & DENSE == 0 {
+            return (line, None);
+        }
+        line.entries[..ENTRIES].fill(NONE);
+        (line.entries[0], line.entries[1]) = (dense as u16, (dense >> 16) as u16);
+        (line, Some(bits))
+    }
+
+    /// For each base the rows that have a first edge, where nothing is known about the last
+    /// row. `dense` has the bits of dense lines.
+    fn firsts(&self, dense: &[Bits]) -> Option<[[u64; 2]; 4]> {
+        if self.flags() & DENSE != 0 {
+            return dense.get(self.bits()).map(|bits| bits.0);
+        }
+        let mut firsts = array::from_fn(|base: usize| {
+            let flip = |bit: usize| (base as u64 >> bit & 1).wrapping_sub(1);
+            array::from_fn(|half| (self.low[half] ^ flip(0)) & (self.high[half] ^ flip(1)))
+        });
+        for entry in self.entries.iter().filter(|&entry| entry >> 7 != NONE >> 7) {
+            let (base, row) = (usize::from(entry >> 14), usize::from(entry >> 7 & 127));
+            let word: &mut u64 = &mut firsts[base][row / HALF];
+            match entry >> FIRST & 3 {
+                0 => *word &= !(1 << (row % HALF)),
+                1 => (),
+                _ => *word |= 1 << (row % HALF),
+            }
+        }
+        Some(firsts)
+    }
+
     fn bits(&self) -> usize {
         self.entries[0] as usize | (self.entries[1] as usize) << 16
     }
@@ -119,6 +212,15 @@ impl Bits {
     }
 }
 
+/// What a file has of [`Lines`].
+pub(super) struct Parts {
+    pub(super) lines: Vec<Line>,
+    pub(super) dense: Vec<Bits>,
+    pub(super) later: [Vec<u32>; 4],
+    pub(super) cuts: Vec<u32>,
+    pub(super) lens: Vec<u32>,
+}
+
 #[derive(Clone)]
 pub(super) struct Lines {
     /// One for every 128 rows, and one that can be empty for the end of all rows.
@@ -137,74 +239,15 @@ pub(super) struct Lines {
 impl Lines {
     /// From the edges and the cut rows with the lengths of their keys.
     pub(super) fn new(edges: &Edges, cuts: Vec<u32>, lens: Vec<u32>) -> Self {
-        let rows = edges.edges.len();
-        let first = edges.begin;
+        let (edges, first) = (&edges.edges, edges.begin);
         let mut behind: [u32; 4] = array::from_fn(|base| first[base]);
-        let (mut dense, mut later) = (Vec::new(), <[Vec<u32>; 4]>::default());
-        let mut entries = Vec::new();
-        let lines = (0..=rows / ROWS).map(|number| {
-            let mut line = Line {
-                middle: [0; 4],
-                low: [0; 2],
-                high: [0; 2],
-                entries: [NONE; ENTRIES + 1],
-            };
-            let mut bits = [Bits([[0; 2]; 4]); 2];
-            entries.clear();
-            for i in 0..ROWS {
-                let row = ROWS * number + i;
-                let (half, bit) = (i / HALF, 1 << (i % HALF));
-                let at = edges.edges.get(row);
-                if i == HALF {
-                    line.middle = behind;
-                    let goes_on = at.map_or(0, |at| !at >> 4);
-                    line.entries[ENTRIES] |= u16::from(goes_on);
-                }
-                let Some(at) = at else {
-                    // The bits of this row say that it has an edge with A. It counts, or
-                    // counting down from the middle would take it off.
-                    behind[0] += 1;
-                    bits.iter_mut().for_each(|bits| bits.0[0][half] |= bit);
-                    continue;
-                };
-                // Whether the next edge with each base is the first one of its source, from
-                // this row on and from the next one on.
-                let (edge, new) = (at & 15, at >> 4);
-                let next = edges.edges.get(row + 1).map_or(15, |at| at >> 4);
-                let (firsts, lasts) = (edge & new, edge & next);
-                let base = if edge != 0 { edge } else { new }.trailing_zeros();
-                if base > 3 {
-                    line.entries[ENTRIES] |= DENSE;
-                }
-                line.low[half] |= bit * u64::from(base & 1);
-                line.high[half] |= bit * u64::from(base >> 1 & 1);
-                for other in 0..4u8 {
-                    let (is_first, is_last) = (firsts >> other & 1, lasts >> other & 1);
-                    let c = usize::from(other);
-                    behind[c] += u32::from(is_first);
-                    bits[0].0[c][half] |= bit * u64::from(is_first);
-                    bits[1].0[c][half] |= bit * u64::from(is_last);
-                    if edge & !new & 1 << other != 0 {
-                        later[c].push(row as u32);
-                    }
-                    let counted = u8::from(u32::from(other) == base);
-                    let (first, last) = (is_first + 1 - counted, is_last + 1 - counted);
-                    if (first, last) != (1, 1) && i < ROWS - 1 {
-                        let place = (c << 7 | i) as u16;
-                        entries.push(place << 7 | u16::from(last << 2 | first));
-                    }
-                }
-            }
-            if entries.len() > ENTRIES {
-                line.entries[ENTRIES] |= DENSE;
-            }
-            if line.flags() & DENSE != 0 {
-                (line.entries[0], line.entries[1]) =
-                    (dense.len() as u16, (dense.len() >> 16) as u16);
-                dense.extend(bits);
-            } else {
-                line.entries[..entries.len()].copy_from_slice(&entries);
-            }
+        let mut dense = Vec::new();
+        let lines = (0..=edges.len() / ROWS).map(|number| {
+            let begin = number * ROWS;
+            let end = edges.len().min(begin + ROWS);
+            let next = edges.get(end).map_or(15, |at| at >> 4);
+            let (line, bits) = Line::new(&edges[begin..end], next, &mut behind, dense.len());
+            dense.extend(bits.into_iter().flatten());
             line
         });
         let mut lines: Vec<_> = lines.collect();
@@ -212,7 +255,13 @@ impl Lines {
             lines[row as usize / ROWS].entries[ENTRIES] |= CUT;
         }
         dense.shrink_to_fit();
-        later.iter_mut().for_each(Vec::shrink_to_fit);
+        let later = array::from_fn(|base| {
+            let rows = edges.iter().zip(0..);
+            let later = rows.filter(|(at, _)| (*at & !(*at >> 4)) >> base & 1 == 1);
+            let mut later: Vec<_> = later.map(|(_, row)| row).collect();
+            later.shrink_to_fit();
+            later
+        });
         Self {
             lines,
             dense,
@@ -221,6 +270,134 @@ impl Lines {
             cuts,
             lens,
         }
+    }
+
+    /// From a file with the edges into `rows` rows. Calls `visit` with each row, the last one
+    /// first, and the bases in front of it, a bit for each.
+    ///
+    /// `None` unless all parts are as [`new`](Self::new) makes them from edges that lead to
+    /// every row but the first one. Then every search stays within the rows.
+    pub(super) fn from_file(
+        parts: Parts,
+        rows: usize,
+        mut visit: impl FnMut(usize, u8),
+    ) -> Option<Self> {
+        let Parts {
+            lines,
+            dense,
+            later,
+            cuts,
+            lens,
+        } = parts;
+        let inside = cuts.iter().all(|&cut| 0 < cut && (cut as usize) < rows);
+        if !inside || !cuts.is_sorted_by(|a, b| a < b) || lines.len() != rows / ROWS + 1 {
+            return None;
+        }
+        // Every line is made again from what it says, from the last one to the first, since a
+        // row without an edge depends on the next edges. What is left of each list:
+        let mut later_left: [&[u32]; 4] = array::from_fn(|base| &later[base][..]);
+        let (mut cuts_left, mut dense_left) = (&cuts[..], dense.len());
+        // What is new behind the rows so far, and for each base the row behind the sources of
+        // all edges before them.
+        let mut next = 15;
+        let mut behind = None;
+        let mut last = [0; 4];
+        for (number, line) in lines.iter().enumerate().rev() {
+            let begin = number * ROWS;
+            let used = (rows - begin).min(ROWS);
+            let mut firsts = line.firsts(&dense)?;
+            let to_last =
+                |base: usize, half: u64| line.middle[base].wrapping_add(half.count_ones());
+            let end = match behind {
+                // The last row of the last line is not in use.
+                None => {
+                    last = array::from_fn(|base| to_last(base, firsts[base][1]));
+                    last
+                }
+                // The last row has what the count of the next line has more.
+                Some(end) => {
+                    let end: [u32; 4] = end;
+                    for (base, [_, half]) in firsts.iter_mut().enumerate() {
+                        *half &= u64::MAX >> 1;
+                        let more = end[base].wrapping_sub(to_last(base, *half));
+                        if more > 1 {
+                            return None;
+                        }
+                        *half |= u64::from(more) << (HALF - 1);
+                    }
+                    end
+                }
+            };
+            let mut edges = [0; ROWS];
+            let after = next;
+            for i in (0..used).rev() {
+                let first = |base: usize| (firsts[base][i / HALF] >> (i % HALF) & 1) as u8;
+                let new = (0..4).fold(0, |new, base| new | first(base) << base);
+                let mut edge = new;
+                for (base, left) in later_left.iter_mut().enumerate() {
+                    if let Some((&row, rest)) = left.split_last()
+                        && row as usize == begin + i
+                    {
+                        // One that is also the first edge makes a difference below.
+                        edge |= 1 << base;
+                        *left = rest;
+                        if new >> base & 1 == 1 {
+                            return None;
+                        }
+                    }
+                }
+                next = new | next & !edge;
+                edges[i] = edge | next << 4;
+                visit(begin + i, edge);
+            }
+            let start = array::from_fn(|base| {
+                let [low, high] = firsts[base].map(u64::count_ones);
+                end[base].wrapping_sub(low + high)
+            });
+            let mut again = start;
+            let (mut made, bits) = Line::new(
+                &edges[..used],
+                after,
+                &mut again,
+                dense_left.wrapping_sub(2),
+            );
+            if let Some(bits) = bits {
+                dense_left = dense_left.checked_sub(2)?;
+                if dense[dense_left..dense_left + 2] != bits {
+                    return None;
+                }
+            }
+            while let Some((&row, rest)) = cuts_left.split_last()
+                && row as usize >= begin
+            {
+                made.entries[ENTRIES] |= CUT;
+                cuts_left = rest;
+            }
+            if made != *line || again != end {
+                return None;
+            }
+            behind = Some(start);
+        }
+        let [a, c, g, t] = behind?;
+        let first = [a, c, g, t, rows as u32];
+        // Rows that are not in use count as A.
+        last[0] = last[0].wrapping_sub((lines.len() * ROWS - rows) as u32);
+        // The first edge with each base is new, and the rows of each base end where those of
+        // the next one begin.
+        let sound = next == 15
+            && a == 1
+            && last == first[1..]
+            && first.is_sorted()
+            && dense_left == 0
+            && later_left.iter().all(|left| left.is_empty());
+        sound.then_some(Self {
+            lines,
+            dense,
+            later,
+            first,
+            cuts,
+            lens,
+        })
     }
 
     pub(super) fn rows(&self) -> usize {
