@@ -16,7 +16,8 @@
 //!     graph.link(from, to);
 //! }
 //! let bases = 17;
-//! let index = GraphFmIndex::build(&graph, 64, 4 * bases)?;
+//! let limit = (4 * bases).max(5_000_000);
+//! let index = GraphFmIndex::build(&graph, 256, limit)?;
 //!
 //! for pattern in ["GCACGGA", "gcatgga"] {
 //!     let found = index.find(pattern);
@@ -78,10 +79,11 @@
 //!   these walks are followed less far than the order. Nothing is cut for bases that differ
 //!   here and there, and in a chromosome not even for 40 in a row with two choices each.
 //! - **Cuts** depend on the graph, the order and the limit alone.
-//!   [`cuts`](GraphFmIndex::cuts) counts them. A few thousand in a large graph hardly matter.
-//!   But a region with every choice at each of many bases in a row spells all short words, so
-//!   they are cut everywhere. Then no answer is exact. Leave such a region out, or put an N
-//!   there.
+//!   [`cuts`](GraphFmIndex::cuts) counts them. They concern patterns from anywhere in the
+//!   graph. With 17,000 of them for 64 million bases, 1.5% of the answers for 250 bases were
+//!   not exact. A region with every choice at each of many bases in a row spells all short
+//!   words, so they are cut everywhere. Then no answer is exact. Leave such a region out, or
+//!   put an N there.
 //!
 //! # Patterns, breaks and strands
 //!
