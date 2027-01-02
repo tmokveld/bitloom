@@ -14,7 +14,7 @@ use crate::seed_index::graph::tests::Plain;
 
 mod fixed;
 
-fn save(index: &GraphFmIndex, metadata: &[u8]) -> Vec<u8> {
+pub(super) fn save(index: &GraphFmIndex, metadata: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
     index.write_to(&mut bytes, metadata).unwrap();
     assert_eq!(bytes.len() as u64, word(&bytes, 24));
@@ -81,8 +81,10 @@ fn indexes(long: bool) -> [GraphFmIndex; 2] {
     let graph = graph(long);
     let bases = super::bases(&graph);
     let index = |limit| GraphFmIndex::build(&graph.segments(), 16, limit).unwrap();
-    // With less, hardly any row is left.
-    let (cut, whole) = (index(bases * 5 / 4), index(100 * bases));
+    // With less, hardly any row is left. With a few other limits, one bit of a line moves an edge
+    // to a row where it is as good, and no reader can tell.
+    let least = bases * if long { 29 } else { 22 } / 20;
+    let (cut, whole) = (index(least), index(100 * bases));
     assert!(cut.cuts() > 0 && whole.cuts() == 0);
     [cut, whole]
 }
@@ -512,6 +514,7 @@ fn edges_from(draw: &mut impl FnMut() -> usize, rows: usize, start: usize) -> Ed
         }
     }
     Edges {
+        at: [0; 4],
         edges,
         begin: ends.map(|end| end as u32),
     }

@@ -2,8 +2,7 @@
 //!
 //! Files contain all of it. A change needs a new version of the format.
 
-use super::keys::Rows;
-use super::lines::Lines;
+use super::rows::{Edges, Rows};
 use crate::fm::places::{Places, STEP};
 
 /// The starts of a row.
@@ -24,35 +23,48 @@ pub(super) struct Stored {
 }
 
 impl Stored {
-    /// Store the starts of a row unless they follow from those of another one. `fronts` has the
-    /// bases in front of each row, a bit for each. `None` if the numbers exceed 32 bits.
-    pub(super) fn new(rows: &Rows, fronts: &[u8], lines: &Lines, end: u32) -> Option<Self> {
+    /// Store the starts of a row unless they follow from those of another one. `None` if the
+    /// numbers exceed 32 bits.
+    pub(super) fn new(rows: &Rows, edges: &Edges, end: u32) -> Option<Self> {
         let mut lists = Vec::new();
         let mut fits = true;
-        let numbers = (0..rows.len()).map(|row| {
-            let starts = rows.of(row);
-            let follows = (fronts[row] & 15).is_power_of_two() && {
-                let source = rows.of(lines.source(row));
-                let free = starts.iter().all(|&start| !start.is_multiple_of(STEP));
-                // No start is 0 here.
-                free && source
-                    .iter()
-                    .copied()
-                    .eq(starts.iter().map(|start| start - 1))
-            };
-            match starts {
-                // The end, which no pattern reaches.
-                [] => None,
-                _ if follows => None,
-                &[start] => Some(start),
-                _ => {
-                    let number = u64::from(end) + lists.len() as u64;
-                    fits &= number <= u32::MAX.into();
-                    lists.push(starts.len() as u32);
-                    lists.extend_from_slice(starts);
-                    Some(number as u32)
-                }
+        // For each base the starts of the source of the last edge. That of the next one is the
+        // same or the next row.
+        let mut sources = edges.at.map(|at| rows.ranges(at));
+        let mut source = [const { 0..0 }; 4];
+        let mut ranges = rows.ranges(0);
+        let numbers = edges.edges.iter().enumerate().map(|(row, &edge)| {
+            let mut firsts = edge & edge >> 4 & 15;
+            while firsts != 0 {
+                let base = firsts.trailing_zeros() as usize;
+                firsts &= firsts - 1;
+                source[base] = sources[base].next().unwrap_or_default();
             }
+            if row == 0 {
+                // The end, which no pattern reaches.
+                return None;
+            }
+            let range = ranges.next().unwrap_or_default();
+            let starts = || range.clone().map(|at| rows.start(at));
+            let follows = (edge & 15).is_power_of_two() && {
+                let source = &source[(edge & 15).trailing_zeros() as usize];
+                // No start is 0 here.
+                source.len() == range.len()
+                    && starts().zip(source.clone()).all(|(start, at)| {
+                        !start.is_multiple_of(STEP) && rows.start(at) == start - 1
+                    })
+            };
+            if follows {
+                return None;
+            }
+            if range.len() == 1 {
+                return Some(rows.start(range.start));
+            }
+            let number = u64::from(end) + lists.len() as u64;
+            fits &= number <= u32::MAX.into();
+            lists.push(range.len() as u32);
+            lists.extend(starts());
+            Some(number as u32)
         });
         let places = Places::store(numbers);
         lists.shrink_to_fit();

@@ -1,11 +1,13 @@
 //! Every walk of every start is spelled by recursion, and the spelling is compared with the
 //! pattern as a string. The reference knows no rows, no order and no limit.
 
-use super::first::MOST;
-use super::keys::Edges;
+use super::blocks::Sizes;
 use super::lines::{Lines, ROWS};
+use super::list::{List, Pool};
+use super::rows::{Edges, Kind};
+use super::walks::{Radix, pack};
 use super::{Built, Error, Found, GraphFmIndex, Place};
-use crate::kmer::tests::oracle::random;
+use crate::kmer::tests::oracle::{random, record};
 use crate::seed_index::graph::tests::{Plain, small, small_with_both, spell};
 use crate::segments;
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,8 +101,45 @@ fn code(base: u8) -> Option<usize> {
     b"ACGT".iter().position(|&b| b == base.to_ascii_uppercase())
 }
 
+/// What the builder says of a row.
+struct Row {
+    shared: u32,
+    len: u32,
+    cut: bool,
+    starts: Vec<u32>,
+}
+
+/// All rows, with that of the end.
+fn rows(built: &Built) -> Vec<Row> {
+    let rows = &built.rows;
+    let end = Row {
+        shared: 0,
+        len: 1,
+        cut: false,
+        starts: Vec::new(),
+    };
+    let others = rows.all().map(|row| {
+        let least = rows.least(row.number as usize);
+        let (len, cut) = match row.kind {
+            Kind::Settled => (least, false),
+            Kind::Cut(len) => (len, true),
+            Kind::Open { .. } => panic!("row {} is still open", row.number),
+        };
+        Row {
+            shared: row.shared,
+            len,
+            cut,
+            starts: row.starts.map(|at| rows.start(at)).collect(),
+        }
+    });
+    [end].into_iter().chain(others).collect()
+}
+
 /// Searches the rows by themselves, without lines and with counting from the first row.
-struct Slow<'a>(&'a Built);
+struct Slow<'a> {
+    built: &'a Built,
+    rows: &'a [Row],
+}
 
 /// The sources of the edges with `base` into some rows.
 fn sources(edges: &Edges, base: usize, low: usize, high: usize) -> (usize, usize) {
@@ -118,7 +157,7 @@ fn sources(edges: &Edges, base: usize, low: usize, high: usize) -> (usize, usize
 impl Slow<'_> {
     /// The rows that a pattern reaches, and whether nothing else can begin there.
     fn find(&self, pattern: &[u8]) -> (core::ops::Range<usize>, bool) {
-        let Built { edges, order, .. } = self.0;
+        let Built { edges, order, .. } = self.built;
         let none = (0..0, true);
         let Some(codes) = pattern.iter().map(|&b| code(b)).collect::<Option<Vec<_>>>() else {
             return none;
@@ -144,20 +183,20 @@ impl Slow<'_> {
     }
 
     fn short(&self, rows: core::ops::Range<usize>, read: usize) -> bool {
-        let keys = &self.0.rows.keys;
-        rows.len() == 1 && keys.is_cut(rows.start) && (keys.len[rows.start] as usize) < read
+        let is_short = |row: &Row| row.cut && (row.len as usize) < read;
+        rows.len() == 1 && is_short(&self.rows[rows.start])
     }
 
     fn places(&self, rows: core::ops::Range<usize>) -> Places {
-        let starts = rows.flat_map(|row| self.0.rows.of(row));
-        starts.map(|&start| self.0.records.locate(start)).collect()
+        let starts = self.rows[rows].iter().flat_map(|row| &row.starts);
+        let places = starts.map(|&start| self.built.records.locate(start));
+        places.collect()
     }
 }
 
 /// The key of every row, as the edges alone spell it, with `$` behind the end of a walk. Also
 /// checks that the key of a row begins the one that each of its edges spells.
-fn spelled_keys(built: &Built) -> Vec<Vec<u8>> {
-    let (len, edges) = (&built.rows.keys.len, &built.edges);
+fn spelled_keys(edges: &Edges, rows: &[Row]) -> Vec<Vec<u8>> {
     // The row and the target of every edge.
     let mut all = Vec::new();
     for (base, &begin) in edges.begin[..4].iter().enumerate() {
@@ -189,9 +228,8 @@ fn spelled_keys(built: &Built) -> Vec<Vec<u8>> {
         }
         key
     };
-    let keys: Vec<_> = (0..len.len())
-        .map(|row| spell(row, len[row] as usize))
-        .collect();
+    let keys = rows.iter().enumerate();
+    let keys: Vec<_> = keys.map(|(i, row)| spell(i, row.len as usize)).collect();
     for (row, target) in all {
         let longer = [&[base(row)], &keys[target][..]].concat();
         assert!(longer.starts_with(&keys[row]), "{row} and {target}");
@@ -201,9 +239,9 @@ fn spelled_keys(built: &Built) -> Vec<Vec<u8>> {
 
 /// Check by the reference, which has longer walks than the order, what the rows promise. Returns
 /// how many have several starts and no mark.
-fn check_rows(built: &Built, reference: &Reference) -> usize {
+fn check_rows(built: &Built, rows: &[Row], reference: &Reference) -> usize {
     let order = built.order as usize;
-    let (rows, keys) = (&built.rows, spelled_keys(built));
+    let keys = spelled_keys(&built.edges, rows);
     // Without what follows a break, which is as the end.
     let padded = reference.spelled.iter().map(|(place, texts)| {
         let texts = texts.iter().map(|text| {
@@ -227,7 +265,7 @@ fn check_rows(built: &Built, reference: &Reference) -> usize {
             .take_while(|(a, b)| a == b)
             .count();
         assert!(pair[0] < pair[1] && common < pair[0].len(), "{pair:?}");
-        assert_eq!(rows.keys.shared[row + 1] as usize, common);
+        assert_eq!(rows[row + 1].shared as usize, common);
     }
     for text in padded.iter().flat_map(|(_, texts)| texts) {
         assert_eq!(keys.iter().filter(|key| text.starts_with(key)).count(), 1);
@@ -244,13 +282,11 @@ fn check_rows(built: &Built, reference: &Reference) -> usize {
         });
         let with: Vec<_> = with.filter(|(_, texts)| !texts.is_empty()).collect();
         let places: Vec<_> = with.iter().map(|&(place, _)| place).collect();
-        let starts = rows
-            .of(row)
-            .iter()
-            .map(|&start| built.records.locate(start));
+        let starts = rows[row].starts.iter();
+        let starts = starts.map(|&start| built.records.locate(start));
         assert_eq!(starts.collect::<Vec<_>>(), places, "{row}");
         // Without a mark all starts spell the same, however long it is.
-        if !rows.keys.is_cut(row) {
+        if !rows[row].cut {
             let text = String::from_utf8_lossy(key);
             assert!(
                 with.windows(2).all(|pair| pair[0].1 == pair[1].1),
@@ -275,9 +311,20 @@ struct Seen {
     cut: usize,
     /// Indexes in which keys had to be made shorter, and those where once was not enough.
     closed: usize,
-    closed_again: usize,
     /// Rows that have several starts and no mark.
     several: usize,
+    /// Indexes that are the same however the work was divided, and those with other cuts.
+    same: usize,
+    other: usize,
+}
+
+/// Any way to divide the work.
+fn any_sizes(draw: &mut impl FnMut() -> usize) -> Sizes {
+    Sizes {
+        block: 1 + (draw() % 4) as u32,
+        depth: [1, 2, 4, 8, 32, 256][draw() % 6],
+        enough: [0, 5, 1 << 22][draw() % 3],
+    }
 }
 
 /// Compare what the rows say of all patterns.
@@ -285,23 +332,28 @@ fn check(
     graph: &Plain,
     order: usize,
     limit: usize,
-    first: u32,
     draw: &mut impl FnMut() -> usize,
     seen: &mut Seen,
 ) {
-    let built = Built::new(&graph.segments(), order, limit, first).unwrap();
-    let case = || format!("order {order}, limit {limit}, first {first}: {graph:?}");
-    let keys = &built.rows.keys;
-    let cuts = (0..keys.rows()).filter(|&row| keys.is_cut(row)).count();
+    let sizes = any_sizes(draw);
+    let built = Built::with(&graph.segments(), order, limit, |_| sizes).unwrap();
+    let case = || format!("order {order}, limit {limit}, {sizes:?}: {graph:?}");
+    let rows = rows(&built);
+    let cuts = rows.iter().filter(|row| row.cut).count();
+    let pairs = rows.iter().map(|row| row.starts.len()).sum::<usize>();
+    assert!(pairs <= limit, "{}", case());
     if cuts == 0 {
         assert_eq!(built.passes, 0, "{}", case());
     }
     seen.cut += usize::from(cuts > 0);
     seen.closed += usize::from(built.passes > 0);
-    seen.closed_again += usize::from(built.passes > 1);
-    let slow = Slow(&built);
+    assert!(built.passes < 2, "{}", case());
+    let slow = Slow {
+        built: &built,
+        rows: &rows,
+    };
     let reference = Reference::new(graph, built.order as usize + 3);
-    seen.several += check_rows(&built, &reference);
+    seen.several += check_rows(&built, &rows, &reference);
     let patterns: Vec<_> = reference.patterns(draw).into_iter().collect();
     let answers: Vec<_> = patterns.iter().map(|pattern| slow.find(pattern)).collect();
     let answers = answers
@@ -311,6 +363,17 @@ fn check(
     let most = built.order as usize;
     let index = GraphFmIndex::from_built(built, &graph.segments()).unwrap();
     assert_eq!((index.order(), index.cuts()), (most, cuts));
+    let usual = GraphFmIndex::build(&graph.segments(), order, limit).unwrap();
+    if cuts == 0 && usual.cuts() == 0 {
+        assert!(
+            file::save(&usual, b"") == file::save(&index, b""),
+            "{}",
+            case()
+        );
+        seen.same += 1;
+    } else {
+        seen.other += 1;
+    }
     // All of this is asked of an index from a file.
     let index = file::reload(&index);
     assert_eq!((index.order(), index.cuts()), (most, cuts));
@@ -403,7 +466,8 @@ fn random_edges(draw: &mut impl FnMut() -> usize, rows: usize, often: usize) -> 
         }
     }
     begin[4] = rows as u32;
-    Edges { edges, begin }
+    let at = [0; 4];
+    Edges { edges, begin, at }
 }
 
 /// All steps between rows near the borders of lines and of their halves, and random ones.
@@ -464,20 +528,7 @@ fn checked_in_the_graph() {
         let index = GraphFmIndex::build(&graph.segments(), 1 << (draw() % 4), limit).unwrap();
         let checked = index.with_graph(&graph.segments()).unwrap();
         for _ in 0..20 {
-            let (mut pattern, numbers) = (Vec::new(), graph.numbers());
-            let mut segment = numbers[draw() % numbers.len()];
-            while pattern.len() < 40 {
-                pattern.extend(graph.text(segment));
-                let links = graph
-                    .all_links()
-                    .into_iter()
-                    .filter(|link| link.0 == segment);
-                let next: Vec<_> = links.map(|link| link.1).collect();
-                if next.is_empty() {
-                    break;
-                }
-                segment = next[draw() % next.len()];
-            }
+            let mut pattern = walk(&graph, 40, &mut draw);
             if draw().is_multiple_of(2) {
                 let at = draw() % pattern.len();
                 pattern[at] = b"ACGT"[draw() % 4];
@@ -491,6 +542,22 @@ fn checked_in_the_graph() {
         }
     }
     assert!(inexact > 500 && wrong > 20, "{inexact}, {wrong}");
+}
+
+/// What a walk spells from the begin of any segment on, until it has `len` bases or ends.
+fn walk(graph: &Plain, len: usize, draw: &mut impl FnMut() -> usize) -> Vec<u8> {
+    let (mut text, numbers) = (Vec::new(), graph.numbers());
+    let links = graph.all_links();
+    let mut segment = numbers[draw() % numbers.len()];
+    loop {
+        text.extend(graph.text(segment));
+        let next = links.range((segment, 0)..=(segment, usize::MAX));
+        let next: Vec<_> = next.map(|link| link.1).collect();
+        if text.len() >= len || next.is_empty() {
+            return text;
+        }
+        segment = next[draw() % next.len()];
+    }
 }
 
 /// Where a pattern begins. There can be too many walks to spell them all, so this keeps for
@@ -548,12 +615,11 @@ fn small_graphs(seed: u32) {
         }
         let order = [1, 2, 3, 4, 8, 8][draw() % 6];
         let limit = bases(&graph) + [0, 0, 1, 2, 5, 10, 1 << 20][draw() % 7];
-        let first = [1, 2, 4, MOST][draw() % 4];
-        check(&graph, order, limit, first, &mut draw, &mut seen);
+        check(&graph, order, limit, &mut draw, &mut seen);
     }
     let common = seen.inexact > 10_000 && seen.cut > 60 && seen.several > 400;
     assert!(
-        common && seen.closed > 20 && seen.closed_again > 0,
+        common && seen.closed > 20 && seen.same > 100 && seen.other > 50,
         "{seen:?}"
     );
 }
@@ -578,16 +644,261 @@ fn small_graphs_with_both_strands_2() {
     small_graphs(93);
 }
 
+/// One pass closes the rows, even if keys have to be made shorter to different lengths and some of
+/// them lie within others, or if what rows share takes two bytes. That is so in few graphs, so
+/// this only builds them.
+#[test]
+fn closed_at_once() {
+    let mut draw = random(99);
+    let mut closed = [0; 2];
+    for i in 0..8000 {
+        let long = i % 16 == 0;
+        let mut graph = if long {
+            repeats(&mut draw)
+        } else {
+            small(&mut draw)
+        };
+        let numbers = graph.numbers();
+        for _ in 0..if long { 0 } else { draw() % 8 } {
+            let mut number = || numbers[draw() % numbers.len()];
+            graph.links.push((number(), number()));
+        }
+        let order = if long { 512 } else { 64 };
+        let bases = bases(&graph);
+        let limit = bases + draw() % (1 + bases);
+        let sizes = any_sizes(&mut draw);
+        let built = Built::with(&graph.segments(), order, limit, |_| sizes).unwrap();
+        assert!(built.passes < 2, "limit {limit}, {sizes:?}: {graph:?}");
+        closed[usize::from(long)] += built.passes;
+    }
+    assert!(closed[0] > 500 && closed[1] > 50, "{closed:?}");
+}
+
+/// Copies of a text with some bases changed, one behind the other, and with sites of several
+/// bases in some. If there are few of both, keys get very long. Walks can go back.
+fn repeats(draw: &mut impl FnMut() -> usize) -> Plain {
+    let len = 30 + draw() % 60;
+    let unit = record(draw, len, 0);
+    let mut graph = Plain::default();
+    let mut ends: Vec<usize> = Vec::new();
+    let often = [1, 2, 9][draw() % 3];
+    let add = |graph: &mut Plain, ends: &[usize], text: Vec<u8>| {
+        let number = graph.texts.len();
+        graph.texts.insert(number, text);
+        graph.links.extend(ends.iter().map(|&end| (end, number)));
+        number
+    };
+    for _ in 0..3 + draw() % 4 {
+        let mut copy = unit.clone();
+        if draw().is_multiple_of(often) {
+            let at = draw() % copy.len();
+            copy[at] = b"ACGT"[draw() % 4];
+        }
+        let mut begin = 0;
+        let sites = if draw().is_multiple_of(often) {
+            draw() % 3
+        } else {
+            0
+        };
+        for _ in 0..sites {
+            let at = (begin + 1 + draw() % 20).min(copy.len() - 1);
+            ends = vec![add(&mut graph, &ends, copy[begin..at].to_vec())];
+            let first = draw();
+            let site = 0..2 + draw() % 2;
+            let site = site.map(|i| add(&mut graph, &ends, vec![b"ACGT"[(first + i) % 4]]));
+            ends = site.collect();
+            begin = at;
+        }
+        ends = vec![add(&mut graph, &ends, copy[begin..].to_vec())];
+    }
+    let count = graph.texts.len();
+    for _ in 0..draw() % 3 {
+        graph.links.push((draw() % count, draw() % count));
+    }
+    graph
+}
+
+/// Keys of hundreds of bases, which are read in many steps, joined, or cut on the way.
+fn long_keys(seed: u32) {
+    let mut draw = random(seed);
+    let (mut same, mut cut, mut inexact) = (0, 0, 0);
+    for _ in 0..60 {
+        let graph = repeats(&mut draw);
+        let order = 32 << (draw() % 5);
+        let build = |limit, sizes: Option<Sizes>| {
+            let usual = Sizes::new(bases(&graph));
+            let sizes = sizes.unwrap_or(usual);
+            let built = Built::with(&graph.segments(), order, limit, |_| sizes).unwrap();
+            assert!(built.passes < 2, "{graph:?}");
+            GraphFmIndex::from_built(built, &graph.segments()).unwrap()
+        };
+        let whole = build(1 << 22, None);
+        let bytes = file::save(&whole, b"");
+        let limit = bases(&graph) * (100 + draw() % 100) / 100;
+        let mut indexes = vec![build(limit, None)];
+        for _ in 0..4 {
+            let sizes = any_sizes(&mut draw);
+            let index = build(1 << 22, Some(sizes));
+            if whole.cuts() == 0 && index.cuts() == 0 {
+                assert!(file::save(&index, b"") == bytes, "{sizes:?}: {graph:?}");
+                same += 1;
+            }
+            indexes.push(build(limit, Some(sizes)));
+        }
+        cut += indexes.iter().filter(|index| index.cuts() > 0).count();
+        indexes.push(whole);
+        for _ in 0..15 {
+            let mut pattern = walk(&graph, 2 * order, &mut draw);
+            if draw().is_multiple_of(2) {
+                let at = draw() % pattern.len();
+                pattern[at] = b"ACGT"[draw() % 4];
+            }
+            pattern.truncate(1 + draw() % pattern.len());
+            let expected = walk_sets(&graph, &pattern);
+            for index in &indexes {
+                let found = index.find(&pattern);
+                let exact = found.exact();
+                let found = list(found);
+                assert!(found.is_superset(&expected), "{graph:?}");
+                assert!(!exact || found == expected, "{graph:?}");
+                let sure = index.cuts() == 0 && pattern.len() <= order;
+                assert!(exact || !sure, "{graph:?}");
+                inexact += usize::from(!exact);
+            }
+        }
+    }
+    assert!(
+        same > 150 && cut > 50 && inexact > 100,
+        "{same}, {cut}, {inexact}"
+    );
+}
+
+#[test]
+fn long_keys_1() {
+    long_keys(96);
+}
+
+#[test]
+fn long_keys_2() {
+    long_keys(97);
+}
+
+/// Two walks that spell the same and meet again are one. Else there would be 2^30 here.
+#[test]
+fn sites_with_the_same_base_twice() {
+    let mut draw = random(98);
+    let texts: Vec<_> = (0..30)
+        .map(|_| (record(&mut draw, 3, 0), record(&mut draw, 1, 0)))
+        .collect();
+    let mut graph = Plain::default();
+    for (text, base) in texts.iter().chain(&texts) {
+        let number = graph.texts.len();
+        graph.texts.insert(number, text.clone());
+        for site in [number + 1, number + 2] {
+            graph.texts.insert(site, base.clone());
+            graph.links.extend([(number, site), (site, number + 3)]);
+        }
+    }
+    graph.texts.insert(graph.texts.len(), b"ACGT".to_vec());
+    for depth in [8, 256] {
+        let sizes = Sizes {
+            depth,
+            ..Sizes::new(bases(&graph))
+        };
+        let limit = 2 * bases(&graph);
+        let built = Built::with(&graph.segments(), 256, limit, |_| sizes).unwrap();
+        let index = GraphFmIndex::from_built(built, &graph.segments()).unwrap();
+        assert_eq!(index.cuts(), 0);
+        let pattern = walk(&graph, 200, &mut draw);
+        let found = index.find(&pattern);
+        assert!(found.exact());
+        assert_eq!(list(found), walk_sets(&graph, &pattern));
+    }
+}
+
+/// Some parts of this graph need more than their share, and the last one of them only has enough
+/// once others are done.
+#[test]
+fn what_others_leave() {
+    let copy = "GTTAATACAGTCGGGGGCTTCGCGCGCCAAGT";
+    let last = "ATACAGTCGGTGGCTTCGCGCGCCAAGT";
+    let first = "GTTAATACAGTCGGGGGCTTCGCGCGCCAATT";
+    let texts = [first, "GTTA", "C", "G", "T", last, copy];
+    let texts: Vec<_> = texts.into_iter().enumerate().collect();
+    let links = [
+        (0, 1),
+        (1, 2),
+        (1, 3),
+        (1, 4),
+        (2, 5),
+        (3, 5),
+        (4, 5),
+        (5, 6),
+        (5, 3),
+    ];
+    let graph = Plain::new(&texts, &links);
+    let sizes = Sizes {
+        block: 3,
+        ..Sizes::new(bases(&graph))
+    };
+    let cuts = |limit| {
+        let built = Built::with(&graph.segments(), 64, limit, |_| sizes).unwrap();
+        rows(&built).iter().filter(|row| row.cut).count()
+    };
+    assert_eq!(cuts(134), 0);
+    assert!(cuts(110) > 0);
+}
+
+/// Lists of many walks are sorted in two steps.
+#[test]
+fn many_walks_in_order() {
+    let mut draw = random(99);
+    let mut radix = Radix::default();
+    for len in [0, 1, 2047, 2048, 5000, 70_000, 3000] {
+        for bits in [3, 64] {
+            let walks = (0..len).map(|_| {
+                let key = (draw() as u64) << 32 ^ draw() as u64;
+                let key = key >> (64 - bits) << (64 - bits);
+                pack(key, 0, (draw() % 1000) as u32, 0)
+            });
+            let mut walks: Vec<_> = walks.collect();
+            let mut expected = walks.clone();
+            expected.sort_unstable();
+            radix.sort(&mut walks);
+            assert!(walks == expected, "{len} walks with {bits} bits");
+        }
+    }
+}
+
+/// Lists of several pieces, which are used again.
+#[test]
+fn long_lists() {
+    let mut pool = Pool::default();
+    for len in [0, 1, 16_384, 16_385, 40_000, 7] {
+        let mut list = List::default();
+        let number = |i: usize| (i * i) as u32 ^ len as u32;
+        for i in 0..len {
+            list.push(number(i), &mut pool);
+        }
+        assert_eq!(list.len(), len);
+        assert!((0..len).all(|i| list.get(i) == number(i)));
+        assert!(list.iter().eq((0..len).map(number)));
+        let mut drained = Vec::new();
+        list.drain(&mut pool, |number| drained.push(number));
+        assert!(drained.into_iter().eq((0..len).map(number)));
+    }
+}
+
 #[test]
 fn errors() {
     let graph = Plain::new(&[(0, "ACGNT")], &[]);
-    let build = |order, limit| Built::new(&graph.segments(), order, limit, MOST).err();
+    let build = |order, limit| Built::new(&graph.segments(), order, limit).err();
     assert_eq!(build(0, 9), Some(Error::Order));
     assert_eq!(build((1 << 30) + 1, 9), Some(Error::Order));
     assert_eq!(build(4, 3), Some(Error::Limit { bases: 4 }));
     assert_eq!(build(4, 4), None);
     let graph = Plain::new(&[(3, "")], &[]);
-    let error = Built::new(&graph.segments(), 4, 4, MOST).err();
+    let error = Built::new(&graph.segments(), 4, 4).err();
     assert_eq!(
         error,
         Some(Error::Graph(segments::Error::EmptySegment { segment: 3 }))

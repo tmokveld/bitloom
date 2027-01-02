@@ -217,13 +217,14 @@ fn dense_regions_of_two() {
     }
 }
 
-/// Most keys of 16 bases have one start here. So these are enough if those next to each other
-/// become one, while walks of 32 bases are far too many.
+/// Most keys of 16 bases have one start here. So 32 walks for each base are enough if each key is
+/// read only as far as it takes, and if rows that became one count once. Walks of 32 bases are
+/// far too many.
 #[test]
 fn a_dense_region_without_cuts() {
-    let [cuts, ..] = dense_region(2, 1, 256, 2000);
+    let [cuts, ..] = dense_region(2, 1, 256, 16);
     assert!(cuts > 0);
-    let [cuts, sure, wrong] = dense_region(2, 1, 256, 3000);
+    let [cuts, sure, wrong] = dense_region(2, 1, 256, 32);
     assert!(cuts == 0 && sure > 10 && wrong == 0);
 }
 
@@ -235,8 +236,10 @@ fn dense_regions_of_four() {
             assert!(cuts > 0 && wrong > 0);
         }
         for apart in 3..=4 {
-            let [cuts, sure, _] = dense_region(4, apart, order, 8);
-            assert!(cuts > 0 && sure > 0);
+            let [cuts, _, wrong] = dense_region(4, apart, order, 2);
+            assert!(cuts > 0 && wrong > 0);
+            let [cuts, sure, wrong] = dense_region(4, apart, order, 8);
+            assert!(cuts == 0 && sure > 10 && wrong == 0);
         }
     }
 }

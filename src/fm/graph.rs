@@ -68,22 +68,28 @@
 //! # Order and limit
 //!
 //! Begin with an order of 256 and a limit of four times the number of bases in all strands, or
-//! of five million if that is more.
+//! of five million if that is more. A limit above 2^32 - 3 counts as that, so a graph of more
+//! than a billion bases gets less than four times as many. In all graphs that were tried
+//! without dense regions, 1.5 times was enough.
 //!
 //! - **The order** is rounded up to a power of two. A higher one costs little, since most
-//!   places can be told apart by a few bases. Building for 256 takes up to one and a half
-//!   times as long as for 64. The index has about the same size, and can even be smaller,
-//!   since it tells more repeats apart.
-//! - **The limit** is how many walks the builder keeps at one time, over the whole graph. It
-//!   bounds the memory for building, at about 70 bytes for each. What does not fit is cut:
-//!   these walks are followed less far than the order. Nothing is cut for bases that differ
-//!   here and there, and in a chromosome not even for 40 in a row with two choices each.
-//! - **Cuts** depend on the graph, the order and the limit alone.
-//!   [`cuts`](GraphFmIndex::cuts) counts them. They concern patterns from anywhere in the
-//!   graph. With 17,000 of them for 64 million bases, 1.5% of the answers for 250 bases were
-//!   not exact. A region with every choice at each of many bases in a row spells all short
-//!   words, so they are cut everywhere. Then no answer is exact. Leave such a region out, or
-//!   put an N there.
+//!   places can be told apart by a few bases. Building for 256 takes hardly longer than for
+//!   64. The index has about the same size, and can even be smaller, since it tells more
+//!   repeats apart.
+//! - **The limit** is how many walks the builder keeps at one time, over the whole graph. From
+//!   every place it keeps one for each word that begins there and has to be told from others.
+//!   Walks that spell the same and meet again are one. This bounds the memory for building, at
+//!   up to about 20 bytes for each walk, or 50 if the order is above 256.
+//! - **Cuts** are made where that is not enough. Then some words stay shorter than it takes to
+//!   tell their places apart, first those that would need the most walks.
+//!   [`cuts`](GraphFmIndex::cuts) counts them. They depend on the graph, the order and the
+//!   limit alone. Nothing is cut for bases that differ here and there, and in a chromosome not
+//!   even for 40 in a row with two choices each, or with four at every second base.
+//! - **What cuts change** concerns patterns from anywhere in the graph. With 85,000 of them
+//!   for 64 million bases, 2% of the answers for 31 bases were not exact, and 13% of those for
+//!   250. A region with every choice at each of many bases in a row spells all short words,
+//!   so they are cut everywhere. Then no answer is exact. Leave such a region out, or put an N
+//!   there.
 //!
 //! # Patterns, breaks and strands
 //!
@@ -117,9 +123,10 @@
 //!
 //! # Memory
 //!
-//! An index takes about 0.8 to 1.3 bytes for each base. To build it takes about 70 to 150
-//! bytes for each base, or more if there are dense regions and the limit allows it, and one
-//! thread. All strands together can have up to 2^32 - 2 bases and breaks.
+//! An index takes about 0.8 to 1.3 bytes for each base. To build it takes about 7 to 12
+//! bytes for each base, or up to 50 if the order is above 256, and one thread. It takes more
+//! if there are dense regions and the limit allows it. All strands together can have up to
+//! 2^32 - 2 bases and breaks.
 //!
 //! # Files
 //!
@@ -144,24 +151,30 @@ use crate::dna::Record;
 pub use crate::file::ReadError;
 use crate::records::Records;
 use crate::segments::{self, Segments};
+use blocks::Sizes;
 use core::hint::black_box;
 use core::iter::FusedIterator;
 use core::ops::Range;
 use core::{fmt, ptr};
-use keys::{Edges, Keys, Paths, Rows};
 use lines::Lines;
+use list::Pool;
+use rows::{Edges, Rows};
 use starts::{Starts, Stored};
 use std::vec;
 use text::{END, Text};
 
+mod blocks;
+mod double;
 mod file;
-mod first;
-mod keys;
 mod lines;
+mod list;
+mod rows;
+mod sort;
 mod starts;
 #[cfg(test)]
 mod tests;
 mod text;
+mod walks;
 
 /// Why a graph cannot be indexed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,8 +189,8 @@ pub enum Error {
         /// How many bases the graph has.
         bases: usize,
     },
-    /// The graph has more than 2^32 - 2 bases and breaks, or so many places with a long
-    /// pattern in common that their lists exceed 32 bits.
+    /// The graph has more than 2^32 - 2 bases and breaks, or so many places with a pattern in
+    /// common that their lists exceed 32 bits.
     TooLarge,
     /// The index was built from another graph.
     OtherGraph,
@@ -211,7 +224,7 @@ struct Built {
     records: Records,
     /// How long patterns can be.
     order: u32,
-    /// The most paths at one time.
+    /// Most pairs of a key and a start at one time.
     limit: u32,
     /// How often keys had to be made shorter because of the keys behind them.
     #[cfg_attr(not(test), expect(dead_code))]
@@ -219,8 +232,17 @@ struct Built {
 }
 
 impl Built {
-    /// With first keys of at most `first` bases.
-    fn new(graph: &Segments<'_>, order: usize, limit: usize, first: u32) -> Result<Self, Error> {
+    fn new(graph: &Segments<'_>, order: usize, limit: usize) -> Result<Self, Error> {
+        Self::with(graph, order, limit, Sizes::new)
+    }
+
+    /// With the `sizes` for a number of bases.
+    fn with(
+        graph: &Segments<'_>,
+        order: usize,
+        limit: usize,
+        sizes: impl FnOnce(usize) -> Sizes,
+    ) -> Result<Self, Error> {
         if !(1..=1 << 30).contains(&order) {
             return Err(Error::Order);
         }
@@ -228,32 +250,9 @@ impl Built {
         let (text, records) = Text::new(graph)?;
         // No row may have the number that stands for none.
         let limit = limit.min(u32::MAX as usize - 2) as u32;
-        let k = order.min(first);
-        let grow = |k: u32, first: Option<(Keys, Paths)>, cut: bool| {
-            let (mut keys, mut paths) = first?;
-            let mut k = k;
-            while k < order && keys::double(&mut keys, &mut paths, &text, limit, cut)? {
-                k *= 2;
-            }
-            Some((keys, paths))
-        };
-        let first = |k: u32, cut: bool| first::keys(&text, k, limit, cut);
-        let whole = first(k, false);
-        let grown = if whole.is_some() {
-            grow(k, whole, true)
-        } else {
-            // Many walks of half the length are the only ones with their key, and need not be
-            // followed. That can be enough to cut none.
-            let half = (k / 2).max(1);
-            grow(half, first(half, false), false).or_else(|| grow(k, first(k, true), true))
-        };
-        let Some((keys, paths)) = grown else {
-            let bases = text.bases();
-            return Err(Error::Limit { bases });
-        };
-        let mut rows = Rows::new(keys, paths);
-        rows.merge();
-        let (edges, passes) = rows.close(&text);
+        let mut pool = Pool::default();
+        let mut rows = blocks::rows(&text, order, limit, sizes(text.bases()), &mut pool)?;
+        let (edges, passes) = rows.close(&text, &mut pool);
         Ok(Self {
             rows,
             edges,
@@ -366,7 +365,7 @@ impl GraphFmIndex {
     /// Returns an [`Error`] if the graph is not sound or too large, or if the numbers are not
     /// possible.
     pub fn build(graph: &Segments<'_>, order: usize, limit: usize) -> Result<Self, Error> {
-        Self::from_built(Built::new(graph, order, limit, first::MOST)?, graph)
+        Self::from_built(Built::new(graph, order, limit)?, graph)
     }
 
     fn from_built(built: Built, graph: &Segments<'_>) -> Result<Self, Error> {
@@ -381,16 +380,13 @@ impl GraphFmIndex {
         } = built;
         let end = text.len() as u32;
         drop(text);
-        let cuts = (0..rows.len()).filter(|&row| rows.keys.is_cut(row));
-        let cuts: Vec<_> = cuts.map(|row| row as u32).collect();
-        let lens = cuts.iter().map(|&row| rows.keys.len[row as usize]);
-        let lens = lens.collect();
+        let (cuts, lens) = rows.cuts.iter().copied().unzip();
         let lines = Lines::new(&edges, cuts, lens);
         // A file has one more number for each base.
         if lines.later.iter().map(Vec::len).sum::<usize>() > u32::MAX as usize - 4 {
             return Err(Error::TooLarge);
         }
-        let stored = Stored::new(&rows, &edges.edges, &lines, end).ok_or(Error::TooLarge)?;
+        let stored = Stored::new(&rows, &edges, end).ok_or(Error::TooLarge)?;
         Ok(Self {
             lines,
             stored,
@@ -783,7 +779,7 @@ impl Walks {
         for at in 0..pattern.len() {
             let base = base(pattern, at);
             self.now
-                .retain(|&place| place != END && text.base(place).map(usize::from) == Some(base));
+                .retain(|&place| place != END && usize::from(text.base(place)) == base);
             if self.now.is_empty() {
                 return false;
             }

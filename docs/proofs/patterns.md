@@ -20,6 +20,8 @@ The index is a sorted list of **keys**. Each is a word, together with all places
 
 Most keys are complete because they have one place. A place alone needs no more bases to be told apart, so keys stay short. Places that spell the same `order` bases stay together in one key, which is complete too.
 
+A key is also complete if its walks **meet**: the walks that spell it lead from each of its places to the same set of bases. Let `TAC` and `GAC` both be in front of `GGT`. `ACG` begins in each of them, and after it both walks are at the first G of `GGT`. In general, take a longer word that begins at one place of the key. Once its walk has spelled the key, it is at one of these bases. A walk from every other place of the key gets to that base too, and can go on in the same way. So all places spell the longer word. That all of them lead to **one** common base is not enough, since one place can have a walk to another base as well, and go on from there.
+
 This is the index of both segments with order 2:
 
 | Key | Places |
@@ -87,7 +89,7 @@ fn main() -> Result<(), Error> {
 
 A base that differs here and there adds few keys. But walks multiply: with two choices at each of 40 bases in a row, 2<sup>40</sup> walks begin in front of them. Most of these need not be followed to their end. Once a place is the only one with a key, no base behind it can tell it from another, and keys next to each other with the same only place become one. What counts are the walks that begin as others do elsewhere.
 
-If even these are too many, `limit` bounds how many are kept at one time. What does not fit is **cut**: these walks are followed less far. What they spell until then becomes the key of every place where it begins, and the key is marked unless it has one place.
+If even these are too many, `limit` bounds how many are kept at one time. What does not fit is **cut**: these walks are followed less far. What they spell until then stays the key of every place where it begins, and the key is marked.
 
 So a cut also concerns places far from the region. How many depends on what the region spells:
 

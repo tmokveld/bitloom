@@ -11,7 +11,7 @@
 //!
 //! Files contain the lines. A change to them needs a new version of the format.
 
-use super::keys::Edges;
+use super::rows::Edges;
 use core::array;
 
 /// Rows in each line.
