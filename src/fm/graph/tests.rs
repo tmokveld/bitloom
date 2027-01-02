@@ -5,6 +5,7 @@ use super::blocks::Sizes;
 use super::lines::{Lines, ROWS};
 use super::list::{List, Pool};
 use super::rows::{Edges, Kind};
+use super::sort::to_cut;
 use super::walks::{Radix, pack};
 use super::{Built, Error, Found, GraphFmIndex, Place};
 use crate::kmer::tests::oracle::{random, record};
@@ -781,6 +782,26 @@ fn long_keys_1() {
 #[test]
 fn long_keys_2() {
     long_keys(97);
+}
+
+/// Those that would grow most for each start they have are cut first, and no more than it takes.
+#[test]
+fn which_keys_are_cut() {
+    // How many pairs each would get, how many it has, and its number.
+    let keys = [(4, 2, 0), (9, 3, 1), (2, 2, 2), (6, 2, 3), (6, 2, 4)];
+    let cut = |most| to_cut(keys.into_iter(), 5, most);
+    for (most, expected) in [
+        (32, &[][..]),
+        (31, &[1]),
+        (26, &[1]),
+        (25, &[1, 3]),
+        (22, &[1, 3]),
+        (21, &[1, 3, 4]),
+        (17, &[0, 1, 3, 4]),
+        (16, &[0, 1, 3, 4]),
+    ] {
+        assert_eq!(cut(most), expected, "at most {most}");
+    }
 }
 
 /// Two walks that spell the same and meet again are one. Else there would be 2^30 here.
