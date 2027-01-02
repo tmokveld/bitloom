@@ -1,4 +1,138 @@
 //! Find where patterns of any length begin in a sequence graph.
+//!
+//! A [`GraphFmIndex`] is for a graph in [`Segments`]. It finds every place where a walk
+//! begins that spells the pattern, **also if the walk crosses links**.
+//!
+//! ```
+//! use bitloom::fm::graph::{GraphFmIndex, Place};
+//! use bitloom::segments::Segments;
+//!
+//! // A base that differs: C or T.
+//! let mut graph = Segments::new();
+//! for (number, text) in ["ACGTTGCA", "C", "T", "GGATCCA"].into_iter().enumerate() {
+//!     graph.add(number, text);
+//! }
+//! for (from, to) in [(0, 1), (0, 2), (1, 3), (2, 3)] {
+//!     graph.link(from, to);
+//! }
+//! let bases = 17;
+//! let index = GraphFmIndex::build(&graph, 64, 4 * bases)?;
+//!
+//! for pattern in ["GCACGGA", "gcatgga"] {
+//!     let found = index.find(pattern);
+//!     assert!(found.exact());
+//!     assert!(found.into_iter().eq([Place { segment: 0, start: 5 }]));
+//! }
+//! assert!(index.find("GCAAGGA").is_empty());
+//! # Ok::<(), bitloom::fm::graph::Error>(())
+//! ```
+//!
+//! A place tells where the pattern begins, not which way it goes on. Settle that with an
+//! alignment. For seeds of one length, a
+//! [`GraphSeedIndex`](crate::seed_index::graph::GraphSeedIndex) is faster, and for records
+//! without links an [`FmIndex`](super::FmIndex) is smaller.
+//!
+//! # What an answer promises
+//!
+//! **No place is ever left out**, however long the pattern is. [`exact`](Found::exact) says
+//! whether the pattern surely begins at all places. If it is `false`, it can be missing at
+//! some of them. That happens in two cases:
+//!
+//! - The pattern has more than [`order`](GraphFmIndex::order) bases.
+//! - A part of the graph has so many walks that the index does not tell all of them apart,
+//!   and a part of the pattern is as in there.
+//!
+//! [`with_graph`](GraphFmIndex::with_graph) checks such places in the graph, and then every
+//! answer is exact.
+//!
+//! ```
+//! use bitloom::fm::graph::{GraphFmIndex, Place};
+//! use bitloom::segments::Segments;
+//!
+//! let mut graph = Segments::new();
+//! graph.add(0, "AGCT");
+//! graph.add(1, "TGCA");
+//! let index = GraphFmIndex::build(&graph, 2, 100)?;
+//!
+//! // Too long for this index, which cannot tell the two G apart.
+//! let found = index.find("AGCA");
+//! assert!(!found.exact());
+//! assert!(found.into_iter().eq([Place { segment: 0, start: 0 }]));
+//! assert_eq!(index.with_graph(&graph)?.find("AGCA"), []);
+//! # Ok::<(), bitloom::fm::graph::Error>(())
+//! ```
+//!
+//! A [worked example with proofs][proof] shows why.
+//!
+//! # Order and limit
+//!
+//! Begin with an order of 256 and a limit of four times the number of bases in all strands.
+//!
+//! - **The order** is rounded up to a power of two. A higher one costs little, since most
+//!   places can be told apart by a few bases. Building for 256 takes up to one and a half
+//!   times as long as for 64. The index has about the same size, and can even be smaller,
+//!   since it tells more repeats apart.
+//! - **The limit** is how many walks the builder keeps at one time, over the whole graph. It
+//!   bounds the memory for building, at about 70 bytes for each. What does not fit is cut:
+//!   these walks are followed less far than the order. Nothing is cut for a base that differs
+//!   here and there, or even at every second base, with two choices each.
+//! - **Cuts** depend on the graph, the order and the limit alone.
+//!   [`cuts`](GraphFmIndex::cuts) counts them. A few thousand in a large graph hardly matter.
+//!   But a region with every choice at each of many bases in a row spells all short words, so
+//!   they are cut everywhere. Then no answer is exact. Leave such a region out, or put an N
+//!   there.
+//!
+//! # Patterns, breaks and strands
+//!
+//! Segments and patterns can be ASCII or packed, and case makes no difference. Every byte
+//! other than A, C, G and T is a break. No walk goes over one, and a pattern with a break is
+//! found nowhere. Neither is an empty one.
+//!
+//! In a graph from [`Segments::both_strands`], one search finds a pattern on both strands. A
+//! place names the strand by its number, and the start is counted along that strand. In one
+//! from [`Segments::new`], search the reverse complement of the pattern too.
+//!
+//! # Many patterns
+//!
+//! [`find_all`](GraphFmIndex::find_all) and [`locate_all`](GraphFmIndex::locate_all) are
+//! several times as fast as single calls if the index does not fit the caches.
+//!
+//! ```
+//! # use bitloom::{fm::graph::{GraphFmIndex, Place}, segments::Segments};
+//! # let mut graph = Segments::new();
+//! # graph.add(0, "AGCT");
+//! # graph.add(1, "TGCA");
+//! # let index = GraphFmIndex::build(&graph, 2, 100)?;
+//! let mut found = Vec::new();
+//! index.find_all(["GC", "TT", "CA"], |_, one| found.push(one));
+//! let mut places = Vec::new();
+//! index.locate_all(&found, |i, place| places.push((i, place.segment, place.start)));
+//! places.sort();
+//! assert_eq!(places, [(0, 0, 1), (0, 1, 1), (2, 1, 2)]);
+//! # Ok::<(), bitloom::fm::graph::Error>(())
+//! ```
+//!
+//! # Memory
+//!
+//! An index takes about 0.8 to 1.3 bytes for each base. To build it takes about 70 to 150
+//! bytes for each base, or more if there are dense regions and the limit allows it, and one
+//! thread. All strands together can have up to 2^32 - 2 bases and breaks.
+//!
+//! # Files
+//!
+//! [`write_to`](GraphFmIndex::write_to) saves an index and
+//! [`read_from`](GraphFmIndex::read_from) loads it, as for an
+//! [`FmIndex`](super#files). The graph is not in the file, and neither are the names of the
+//! segments. `with_graph` notices if the graph is another one.
+//!
+//! # References
+//!
+//! [Sirén, Välimäki and Mäkinen (2014)](https://doi.org/10.1109/TCBB.2013.2297101) index the
+//! walks of a graph by sorting what they spell. [Sirén (2017)][gcsa2] stops at a fixed
+//! length, which is the order here, and merges keys with equal starts.
+//!
+//! [proof]: https://github.com/tmokveld/bitloom/blob/main/docs/proofs/patterns.md
+//! [gcsa2]: https://doi.org/10.1137/1.9781611974768.2
 
 use super::MANY;
 use super::places::STEP;
@@ -207,7 +341,8 @@ impl<'p> Search<'p> {
 }
 
 impl GraphFmIndex {
-    /// Index a graph.
+    /// Index a graph, for exact answers to patterns of up to `order` bases. `limit` is how many
+    /// walks to keep at one time. See [how to choose both](self#order-and-limit).
     ///
     /// # Errors
     /// Returns an [`Error`] if the graph is not sound or too large, or if the numbers are not
@@ -259,7 +394,9 @@ impl GraphFmIndex {
         self.limit as usize
     }
 
-    /// How many keys are shorter than it takes to tell their starts apart.
+    /// How many keys are shorter than it takes to tell their places apart. A pattern that is
+    /// longer than one of them, where it has that key, has no exact answer. Without any, all
+    /// patterns of up to [`order`](Self::order) bases have one.
     pub fn cuts(&self) -> usize {
         self.lines.cuts.len()
     }
@@ -498,7 +635,7 @@ impl fmt::Debug for Found<'_> {
 
 impl Found<'_> {
     /// Whether the pattern surely begins at all of the places. If not, it can be missing at
-    /// some of them. There is never one that is left out.
+    /// some of them, and [`WithGraph::find`] tells. There is never one that is left out.
     pub fn exact(&self) -> bool {
         self.exact
     }
@@ -578,7 +715,9 @@ impl fmt::Debug for WithGraph<'_> {
 }
 
 impl GraphFmIndex {
-    /// Check places in the graph, so that answers are exact for patterns of any length.
+    /// Check places in the graph, so that answers are exact for patterns of any length. Only
+    /// those of an answer that is not exact need it. Keep the result for many patterns, since
+    /// each call reads the whole graph.
     ///
     /// # Errors
     /// Returns [`Error::OtherGraph`] if the index was built from another graph.

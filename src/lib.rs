@@ -2,8 +2,9 @@
 //! [`kmer`] and gapped words with [`spaced`], or select some of the words with
 //! [`minimizer`], [`syncmer`] or [`sample`]. Look up where any of them occur with
 //! [`postings`], keep the scan settings with the postings using [`seed_index`],
-//! index the seeds of a sequence graph in [`segments`] with [`seed_index::graph`],
-//! or find patterns of any length with [`fm`].
+//! or find patterns of any length with [`fm`]. For a sequence graph in
+//! [`segments`], index its seeds with [`seed_index::graph`] or find patterns
+//! of any length with [`fm::graph`].
 //!
 //! Use [`kmer::DnaKmer`] for a single word and [`kmer::DnaKmers`] for a
 //! resumable rolling scan. For whole records, use a
@@ -41,6 +42,8 @@ mod proofs {
     mod gaps {}
     #[doc = include_str!("../docs/proofs/graph.md")]
     mod graph {}
+    #[doc = include_str!("../docs/proofs/patterns.md")]
+    mod patterns {}
     #[doc = include_str!("../docs/proofs/strands.md")]
     mod strands {}
 }

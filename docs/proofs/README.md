@@ -7,5 +7,6 @@
 | [How long can a match be without a syncmer?](gaps.md) | `GTACCATG`, where the ranks fall towards both ends |
 | [What does the other strand select?](strands.md) | `AGGGTGAAC`, with two k-mers of equal rank, and `ACGT`, which looks the same from both strands |
 | [When can a lookup in a graph miss a match?](graph.md) | A branch with too many walks that is still found from its other end |
+| [What does `exact` promise for a pattern in a graph?](patterns.md) | `AGCA`, which two segments seem to have although neither does |
 
 These are written arguments. The examples run as tests with `cargo test --doc`.

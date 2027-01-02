@@ -24,7 +24,8 @@
 //! ```
 //!
 //! Matches are exact. If all patterns are seeds of one length,
-//! [`postings`](crate::postings) are many times as fast, but they take more memory.
+//! [`postings`](crate::postings) are many times as fast, but they take more memory. For
+//! segments that are joined by links, see [`graph`].
 //!
 //! # Patterns
 //!

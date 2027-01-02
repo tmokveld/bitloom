@@ -3,7 +3,7 @@
 [![CI](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tmokveld/bitloom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers, syncmers and samples of k-mers**, and for finding where such seeds or patterns of any length occur. Seeds can also be those of a sequence graph. Scan ASCII once or pack a record for repeated queries. Borrowed views and k-mer scans need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
+Bitloom is a Rust library for **packed DNA sequences, k-mers, spaced seeds, minimizers, syncmers and samples of k-mers**, and for finding where such seeds or patterns of any length occur, in records as well as in sequence graphs. Scan ASCII once or pack a record for repeated queries. Borrowed views and k-mer scans need no heap allocation. Bitloom forbids unsafe Rust in the crate and has no dependencies by default.
 
 ## Rust API
 
@@ -223,6 +223,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | What two genomes or samples have in common | K-mers with a `Sample` |
 | Distant sequences with few insertions and deletions | Spaced seeds, all or with a `Sample` |
 | A [sequence graph](#sequence-graphs) | The same as for records. Minimizers follow longer walks than closed syncmers, which matters where many short segments branch |
+| Patterns of any length | No seeds. Use an [FM-index](#fm-index), also [of a graph](#patterns-in-a-graph) |
 
 ## Seed indexes
 
@@ -387,6 +388,43 @@ fn main() -> Result<(), Error> {
 - **Files:** `write_to` saves an index and `read_from` loads it, on any machine. That takes far less time and memory than to build it again. Changed and missing bytes give an error, and so does another version of the format. Save the names of the records with it, as bytes of your own. To replace a file safely, write to a new one and rename it.
 - **Or postings:** If all patterns are seeds of one length, postings are many times as fast, but larger if many seeds are kept.
 
+### Patterns in a graph
+
+A `GraphFmIndex` finds every place in a [sequence graph](#sequence-graphs) where a pattern of any length begins, **including patterns that cross links**.
+
+```rust
+use bitloom::fm::graph::{Error, GraphFmIndex, Place};
+use bitloom::segments::Segments;
+
+fn main() -> Result<(), Error> {
+    // A base that differs: C or T.
+    let mut graph = Segments::new();
+    for (number, text) in ["ACGTTGCA", "C", "T", "GGATCCA"].into_iter().enumerate() {
+        graph.add(number, text);
+    }
+    for (from, to) in [(0, 1), (0, 2), (1, 3), (2, 3)] {
+        graph.link(from, to);
+    }
+    let bases = 17;
+    let index = GraphFmIndex::build(&graph, 256, 4 * bases)?;
+    let found = index.find("GCATGGA");
+    assert!(found.exact());
+    let places: Vec<Place> = found.into_iter().collect();
+    assert_eq!(places, [Place { segment: 0, start: 5 }]);
+    Ok(())
+}
+```
+
+- **Places:** Each comes once, by segment and start. It tells where the pattern begins, not which way it goes on. Settle that with an alignment.
+- **Exact:** No place is ever left out. If `exact()` is true, the pattern begins at all of them. If it is not, it can be missing at some. Then `index.with_graph(&graph)?.find(pattern)` checks them in the graph, and is exact at any length. [What `exact` promises](docs/proofs/patterns.md).
+- **Order:** The second number is how long patterns can be for an exact answer. It is rounded up to a power of two. Begin with 256. A lower order hardly makes the index smaller.
+- **Limit:** The third number is how many walks are kept at one time while building. Begin with four times the number of bases, counting both strands if the graph has both. It bounds the memory, at about 70 bytes for each walk. Where too many walks begin, they are cut, and answers that depend on them are not exact. `index.cuts()` counts that, and 0 is usual.
+- **Dense regions:** With two choices at each of 40 bases in a row, building takes longer and needs all of the limit, but nearly all answers stay exact. With four choices each, such a region spells every short word, and then no answer in the whole graph is exact. Put an N into it, or leave it out.
+- **Strands:** With `Segments::both_strands()` one search covers both, and a place names the strand by its number. With `Segments::new()`, search the reverse complement too.
+- **Memory:** About 0.8 to 1.3 bytes for each base. Building takes about 70 to 150 bytes for each base, and more for dense regions. All strands together can have 2^32 - 2 bases and breaks.
+- **Many patterns:** `find_all` and `locate_all` are several times as fast as single calls if the index does not fit the caches.
+- **Files:** `write_to` and `read_from` work as above. The graph is not in the file, and `with_graph` refuses another one.
+
 ## Reusable DNA records
 
 `PackedDna` owns a normalized record, independent of k. `view()` borrows it; `slice(start..end)` returns a new `PackedDnaView` in constant time, even across byte boundaries. A view is `Copy` and borrows only the backing storage. Its positions and nested ranges start at **zero in that view**. Add the slice start to recover a parent coordinate. Reversed and out-of-bounds ranges return `None`; an empty range at the end is valid.
@@ -428,7 +466,7 @@ fn main() -> Result<(), Error> {
 
 ## Proofs
 
-[Worked examples and proofs](docs/proofs/README.md) explain what the definitions do not show at once: how long a match can be without a syncmer, what the other strand selects, and when a lookup in a graph can miss a match.
+[Worked examples and proofs](docs/proofs/README.md) explain what the definitions do not show at once: how long a match can be without a syncmer, what the other strand selects, when a lookup in a graph can miss a match, and when a place found in a graph is sure.
 
 ## Local development
 
@@ -458,6 +496,6 @@ cargo bench --locked --manifest-path tools/kmer-bench/Cargo.toml --bench seeds
 
 ## Scope
 
-Packed DNA is usable without seeding or indexing, and postings do not depend on how seeds are selected. An FM-index does not need seeds. Other seed families, other indexes, approximate search, and candidate discovery are not implemented.
+Packed DNA is usable without seeding or indexing, and postings do not depend on how seeds are selected. An FM-index does not need seeds. Links with overlaps, the paths of haplotypes in a graph, other seed families, other indexes, approximate search, and candidate discovery are not implemented.
 
 [MIT license](LICENSE)
