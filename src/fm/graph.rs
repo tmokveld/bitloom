@@ -722,7 +722,8 @@ impl GraphFmIndex {
     /// # Errors
     /// Returns [`Error::OtherGraph`] if the index was built from another graph.
     pub fn with_graph(&self, graph: &Segments<'_>) -> Result<WithGraph<'_>, Error> {
-        if graph.digest()? != self.digest {
+        // The digest does not say whether the graph has both strands.
+        if graph.digest()? != self.digest || graph.has_both() != self.both {
             return Err(Error::OtherGraph);
         }
         let (text, _) = Text::new(graph)?;

@@ -232,6 +232,39 @@ fn the_same_bytes_for_the_same_graph() {
     other(&moved);
 }
 
+/// Without links the digest is the same for one strand and for both, but places are not.
+#[test]
+fn strands_make_another_graph() {
+    let one = Plain::new(&[(0, "ACGGT"), (2, "CAT")], &[]);
+    let two = Plain {
+        both: true,
+        ..one.clone()
+    };
+    let digest = |graph: &Plain| graph.segments().digest().unwrap();
+    assert_eq!(digest(&one), digest(&two));
+    for (graph, other) in [(&one, &two), (&two, &one)] {
+        let index = GraphFmIndex::build(&graph.segments(), 4, 100).unwrap();
+        let index = reload(&index);
+        assert!(index.with_graph(&graph.segments()).is_ok());
+        let error = index.with_graph(&other.segments()).unwrap_err();
+        assert_eq!(error, super::Error::OtherGraph);
+    }
+}
+
+/// Graphs in which nothing can be found.
+#[test]
+fn no_base() {
+    for texts in [&[][..], &[(3, "N")], &[(0, "NN"), (4, "n-")]] {
+        let graph = Plain::new(texts, &[]);
+        let index = GraphFmIndex::build(&graph.segments(), 64, 0).unwrap();
+        let index = reload(&index);
+        assert_eq!((index.cuts(), index.limit()), (0, 0));
+        assert!(places_of_all(&index).iter().all(Places::is_empty));
+        let checked = index.with_graph(&graph.segments()).unwrap();
+        assert_eq!(checked.find("A"), []);
+    }
+}
+
 #[test]
 fn every_flip_and_every_cut() {
     for index in indexes(false) {
